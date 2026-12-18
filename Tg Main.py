@@ -1,0 +1,1943 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Готовый чат-бот для MAX (Long Polling) для заполнения договора найма квартиры гостем.
+Гость выбирает квартиру (или переходит по диплинку), вводит:
+  1. ФИО полностью
+  2. Дату заезда
+  3. Дату выезда
+  4. Сервис бронирования (Авито, Суточно.ру, Островок, Циан или другой)
+  5. Стоимость проживания с сервиса бронирования
+После подтверждения бот формирует заполненный PDF-договор с правилами проживания
+и отправляет его гостю (и опционально администратору).
+
+Установка зависимостей:
+    pip install requests reportlab
+
+Запуск:
+    1) Укажите BOT_TOKEN (токен бота MAX из раздела Чат-боты -> Настройки).
+    2) При необходимости укажите ADMIN_USER_ID (ваш user_id в MAX для копий договоров).
+    3) Запустите: python max_contract_bot.py
+"""
+
+import hashlib
+import json
+import threading
+import os
+import random
+import re
+import time
+import logging
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import requests
+import urllib3
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import mm
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.lib import colors
+
+# ==============================================================================
+# НАСТРОЙКИ БОТА (заполните перед запуском)
+# ==============================================================================
+# На Bothost токен подставляется автоматически из поля "Bot Token" в панели управления.
+# Для локального запуска на ПК задайте переменную окружения MAX_BOT_TOKEN или впишите токен вместо "".
+BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TG_BOT_TOKEN") or ""
+ADMIN_USER_ID = os.getenv("TG_ADMIN_USER_ID") or os.getenv("ADMIN_USER_ID") or ""
+
+API_BASE = "https://platform-api2.max.ru"
+# Для platform-api2.max.ru требуется корневой сертификат Минцифры (Russian Trusted Root CA).
+# Если он ещё не добавлен в систему/certifi, оставьте False; после установки сертификата поставьте True.
+VERIFY_SSL = False
+OUTPUT_DIR = Path("./generated_contracts")
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# Данные Наймодателя
+LANDLORD = {
+    "name": "Индивидуальный предприниматель Канунников Владимир Сергеевич",
+    "short_name": "ИП Канунников В.С.",
+    "inn": "771001284350",
+    "phone": "89273379436",
+    "checkin_time": "14:00",
+    "checkout_time": "12:00",
+}
+
+# Список квартир (поддерживаются диплинки ?start=apt_1 ... ?start=apt_5)
+APARTMENTS: Dict[str, Dict[str, str]] = {
+    "1": {
+        "title": "Жквартира",
+        "address": "г. Уфа, ул. Пархоменко, д. 156Ж, кв. 92",
+    },
+    "2": {
+        "title": "Жстудия",
+        "address": "г. Уфа, ул. Пархоменко, д. 156Ж, кв. 92",
+    },
+    "3": {
+        "title": "Квартира на Ибрагимова",
+        "address": "г. Уфа, б-р Ибрагимова, д. 90/2, кв. 476",
+    },
+    "4": {
+        "title": "Черника",
+        "address": "г. Уфа, ул. Пархоменко, д. 156А, кв. 4",
+    },
+    "5": {
+        "title": "Оливка",
+        "address": "г. Уфа, ул. Пархоменко, д. 156А, кв. 4",
+    },
+}
+
+BOOKING_SOURCES = ["Авито", "Суточно.ру", "Островок", "Циан", "Напрямую", "Другой сервис"]
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("tg_igosti_bot")
+
+# Простое хранилище состояний диалога в памяти: {user_id: {...}}
+USER_SESSIONS: Dict[int, Dict[str, Any]] = {}
+# Временное хранилище подписанных заявок, ожидающих кнопки "Одобрить договор": {guest_user_id: {...}}
+PENDING_APPROVALS: Dict[int, Dict[str, Any]] = {}
+
+# ==============================================================================
+# ИНТЕГРАЦИЯ С TTLOCK OPEN PLATFORM (euapi.ttlock.com) И BOTHELP «ГИД ГОСТЯ»
+# Все секреты задаются в Bothost -> Настройки -> Переменные окружения.
+# ==============================================================================
+TTLOCK_API_BASE = os.getenv("TTLOCK_API_BASE", "https://euapi.ttlock.com").rstrip("/")
+TTLOCK_CLIENT_ID = os.getenv("TTLOCK_CLIENT_ID", "").strip()
+TTLOCK_CLIENT_SECRET = os.getenv("TTLOCK_CLIENT_SECRET", "").strip()
+TTLOCK_USERNAME = os.getenv("TTLOCK_USERNAME", "").strip()
+TTLOCK_PASSWORD = os.getenv("TTLOCK_PASSWORD", "")
+TTLOCK_BEFORE_CHECKIN_MIN = int(os.getenv("TTLOCK_BEFORE_CHECKIN_MIN", "0") or 0)
+TTLOCK_AFTER_CHECKOUT_MIN = int(os.getenv("TTLOCK_AFTER_CHECKOUT_MIN", "0") or 0)
+# Часовой пояс Уфы (UTC+5) для точного расчёта начала/окончания действия кода
+UFA_TZ = timezone(timedelta(hours=5))
+
+# Привязка замков к квартирам через переменные окружения (можно несколько lockId через запятую)
+# Например: TTLOCK_LOCK_IDS_1="123456,789012"
+def get_apartment_lock_ids(apt_id: str) -> List[int]:
+    raw = os.getenv(f"TTLOCK_LOCK_IDS_{apt_id}", "").strip()
+    ids: List[int] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if part.isdigit():
+            ids.append(int(part))
+    return ids
+
+
+# Диплинки блоков-инструкций в BotHelp («Гид гостя»), задаются в env:
+# BOTHELP_GUIDE_URL_1 ... BOTHELP_GUIDE_URL_5
+BOTHELP_GUIDE_URLS: Dict[str, str] = {
+    str(i): os.getenv(f"BOTHELP_GUIDE_URL_{i}", "").strip() for i in range(1, 6)
+}
+
+# Постоянный каталог данных на Bothost (/app/data) или локальная папка ./data
+DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data" if Path("/app/data").exists() else "./data"))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+VIDEOS_DB_PATH = DATA_DIR / "tg_videos.json"
+BOOKINGS_DB_PATH = DATA_DIR / "tg_bookings.json"
+# ID горничной в MAX (укажите в Bothost -> Переменные окружения -> CLEANER_USER_ID)
+CLEANER_USER_ID = (os.getenv("TG_CLEANER_USER_ID") or os.getenv("CLEANER_USER_ID") or "").strip()
+# Время автоматического напоминания в день выезда (по Уфе, UTC+5)
+CHECKOUT_REMINDER_TIME = os.getenv("CHECKOUT_REMINDER_TIME", "10:30").strip()
+
+
+def load_bookings() -> Dict[str, Dict[str, Any]]:
+    if not BOOKINGS_DB_PATH.exists():
+        return {}
+    try:
+        data = json.loads(BOOKINGS_DB_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        logger.warning("Не удалось прочитать bookings.json: %s", exc)
+        return {}
+
+
+def save_bookings(bookings: Dict[str, Dict[str, Any]]) -> None:
+    BOOKINGS_DB_PATH.write_text(json.dumps(bookings, ensure_ascii=False, indent=2), encoding="utf-8")
+
+# Коллаж с 5 квартирами (кладётся рядом с main.py в репозиторий GitHub)
+COLLAGE_PATH = Path(__file__).resolve().parent / "apartments_collage_v3.png"
+
+# Кэш одобренных гостей (чтобы работала кнопка «Запросить ссылку на домофон/шлагбаум»)
+APPROVED_GUESTS: Dict[int, Dict[str, Any]] = {}
+# Состояние загрузки видео администратором: {admin_user_id: apt_id}
+ADMIN_VIDEO_UPLOAD: Dict[int, str] = {}
+ADMIN_LINK_REPLY: Dict[int, Dict[str, Any]] = {}
+GUEST_FEEDBACK_PENDING: Dict[int, Dict[str, Any]] = {}
+YANDEX_REVIEWS_URL = "https://yandex.ru/maps/org/igosti/225686890487/reviews/"
+# Кэш загруженного токена коллажа
+_COLLAGE_TOKEN_CACHE: Optional[str] = None
+
+
+def load_apartment_videos() -> Dict[str, List[Dict[str, str]]]:
+    if not VIDEOS_DB_PATH.exists():
+        return {}
+    try:
+        data = json.loads(VIDEOS_DB_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        logger.warning("Не удалось прочитать videos.json: %s", exc)
+        return {}
+
+
+def save_apartment_videos(videos: Dict[str, List[Dict[str, str]]]) -> None:
+    VIDEOS_DB_PATH.write_text(json.dumps(videos, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# Готовые инструкции заселения для всех 5 квартир
+CHECKIN_INSTRUCTIONS: Dict[str, str] = {
+    "1": (
+        "Это Владимир. Спасибо, что выбрали мои апартаменты для проживания! 🙏🤝🎉\n\n"
+        "📍 Адрес: ул. Пархоменко, 156Ж, подъезд 2, этаж 2, кв. 92.\n"
+        "🚪 Подъезд / домофон: код 920788 (порядок: трубка → код → трубка).\n"
+        "🔑 Вход в апартаменты: при входе в квартиру ВАША ДВЕРЬ — ПРЯМО (табличка «ЖКВАРТИРА»).\n\n"
+        "В квартире два отдельных объекта: ваша квартира (дверь прямо) и студия (дверь налево, там могут проживать другие гости). "
+        "Большая просьба закрывать свою дверь и не оставлять вещи в коридоре.\n\n"
+        "📶 Wi-Fi: логин vozduh | пароль 6y5t4r3e2w1q\n\n"
+        "👍 У нас полностью дистанционный заезд — никого ждать с ключами не нужно!\n"
+        "🛎️ Если захотите продлить проживание, напишите заранее, чтобы мы закрыли за вами даты.\n"
+        "🛏️ Пожалуйста, напишите примерное время вашего выезда."
+    ),
+    "2": (
+        "Это Владимир. Спасибо, что выбрали мои апартаменты для проживания! 🙏🤝🎉\n\n"
+        "📍 Адрес: ул. Пархоменко, 156Ж, подъезд 2, этаж 2, кв. 92.\n"
+        "🚪 Подъезд / домофон: код 920788 (порядок: трубка → код → трубка).\n"
+        "🔑 Вход в апартаменты: при входе в квартиру ВАША ДВЕРЬ — НАЛЕВО (табличка «ЖСТУДИЯ»).\n\n"
+        "В квартире два отдельных объекта: ваша студия (дверь налево) и квартира (дверь прямо, там могут проживать другие гости). "
+        "Большая просьба закрывать свою дверь и не оставлять вещи в коридоре.\n\n"
+        "📶 Wi-Fi: логин vozduh | пароль 6y5t4r3e2w1q\n\n"
+        "👍 У нас полностью дистанционный заезд — никого ждать с ключами не нужно!\n"
+        "🛎️ Если захотите продлить проживание, напишите заранее, чтобы мы закрыли за вами даты.\n"
+        "🛏️ Пожалуйста, напишите примерное время вашего выезда."
+    ),
+    "3": (
+        "Это Владимир. Спасибо, что выбрали мои апартаменты для проживания! 🙏🤝🎉\n\n"
+        "📍 Адрес: б-р Ибрагимова, 90/2, секция А, подъезд 4, этаж 8, кв. 476.\n\n"
+        "🚗 Заезд на машине (шлагбаум): подъедьте к шлагбауму, нажмите «Секция А» и скажите: «На заселение в кв. 476».\n"
+        "🚪 Вход в подъезд: нажмите кнопку «Консьерж» и скажите: «На заселение в кв. 476».\n"
+        "🔑 Магниты: в квартире вас ждут магниты от шлагбаума, домофона и двери (см. видео «Магниты Гранд»). "
+        "Большая просьба не забыть оставить их в квартире при выезде!\n\n"
+        "📶 Wi-Fi: QR-код есть в квартире. Вручную: логин Vozduh | пароль 6n5b4v3c2x1z\n\n"
+        "👍 У нас полностью дистанционный заезд — никого ждать с ключами не нужно!\n"
+        "🛎️ Если захотите продлить проживание, напишите заранее, чтобы мы закрыли за вами даты.\n"
+        "🛏️ Пожалуйста, напишите примерное время вашего выезда."
+    ),
+    "4": (
+        "Это Владимир. Спасибо, что выбрали мои апартаменты для проживания! 🙏🤝🎉\n\n"
+        "📍 Адрес: ул. Пархоменко, 156А, подъезд 1, этаж 2, кв. 4.\n"
+        "🚪 Подъезд / домофон: код 130788 (порядок: трубка → код → трубка).\n"
+        "🔑 Вход в студию: ПРАВАЯ дверь внутри квартиры.\n\n"
+        "📶 Wi-Fi: логин vozduh | пароль 6y5t4r3e2w1q\n\n"
+        "🚗 Шлагбаум: ссылка на открытие действует до 24 часов (подъезжаете к шлагбауму, переходите по ссылке и нажимаете на замочек). "
+        "Если понадобится свежая ссылка — нажмите кнопку «Запросить ссылку на домофон/шлагбаум» ниже, и я сразу пришлю новую!\n\n"
+        "👍 У нас полностью дистанционный заезд — никого ждать с ключами не нужно!\n"
+        "🛎️ Если захотите продлить проживание, напишите заранее, чтобы мы закрыли за вами даты.\n"
+        "🛏️ Пожалуйста, напишите примерное время вашего выезда."
+    ),
+    "5": (
+        "Это Владимир. Спасибо, что выбрали мои апартаменты для проживания! 🙏🤝🎉\n\n"
+        "📍 Адрес: ул. Пархоменко, 156А, подъезд 1, этаж 2, кв. 4.\n"
+        "🚪 Подъезд / домофон: код 130788 (порядок: трубка → код → трубка).\n"
+        "🔑 Вход в студию: ЛЕВАЯ дверь внутри квартиры.\n\n"
+        "📶 Wi-Fi: логин vozduh | пароль 6y5t4r3e2w1q\n\n"
+        "🚗 Шлагбаум: ссылка на открытие действует до 24 часов (подъезжаете к шлагбауму, переходите по ссылке и нажимаете на замочек). "
+        "Если понадобится свежая ссылка — нажмите кнопку «Запросить ссылку на домофон/шлагбаум» ниже, и я сразу пришлю новую!\n\n"
+        "👍 У нас полностью дистанционный заезд — никого ждать с ключами не нужно!\n"
+        "🛎️ Если захотите продлить проживание, напишите заранее, чтобы мы закрыли за вами даты.\n"
+        "🛏️ Пожалуйста, напишите примерное время вашего выезда."
+    ),
+}
+
+
+class TTLockClient:
+    """Клиент для TTLock Open Platform Cloud API (только чтение замков и создание кодов)."""
+
+    def __init__(self) -> None:
+        self.access_token: Optional[str] = None
+        self.expires_at: float = 0.0
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(TTLOCK_CLIENT_ID and TTLOCK_CLIENT_SECRET and TTLOCK_USERNAME and TTLOCK_PASSWORD)
+
+    def _get_token(self) -> str:
+        if self.access_token and time.time() < self.expires_at - 60:
+            return self.access_token
+        pwd_md5 = hashlib.md5(TTLOCK_PASSWORD.encode("utf-8")).hexdigest().lower()
+        resp = requests.post(
+            f"{TTLOCK_API_BASE}/oauth2/token",
+            data={
+                "clientId": TTLOCK_CLIENT_ID,
+                "clientSecret": TTLOCK_CLIENT_SECRET,
+                "username": TTLOCK_USERNAME,
+                "password": pwd_md5,
+            },
+            timeout=20,
+        )
+        data = resp.json()
+        if "access_token" not in data:
+            raise RuntimeError(f"Ошибка авторизации TTLock: {data}")
+        self.access_token = data["access_token"]
+        self.expires_at = time.time() + int(data.get("expires_in", 7200))
+        return self.access_token
+
+    def list_locks(self) -> List[Dict[str, Any]]:
+        token = self._get_token()
+        resp = requests.get(
+            f"{TTLOCK_API_BASE}/v3/lock/list",
+            params={
+                "clientId": TTLOCK_CLIENT_ID,
+                "accessToken": token,
+                "pageNo": 1,
+                "pageSize": 100,
+                "date": int(time.time() * 1000),
+            },
+            timeout=20,
+        )
+        data = resp.json()
+        if data.get("errcode"):
+            raise RuntimeError(f"Ошибка получения списка замков TTLock: {data}")
+        return data.get("list") or []
+
+    def add_period_passcode(
+        self,
+        lock_id: int,
+        passcode: str,
+        start_ms: int,
+        end_ms: int,
+        name: str,
+    ) -> Dict[str, Any]:
+        token = self._get_token()
+        resp = requests.post(
+            f"{TTLOCK_API_BASE}/v3/keyboardPwd/add",
+            data={
+                "clientId": TTLOCK_CLIENT_ID,
+                "accessToken": token,
+                "lockId": lock_id,
+                "keyboardPwd": passcode,
+                "keyboardPwdName": name[:50],
+                "keyboardPwdType": 3,  # 3 = period (временный код на даты проживания)
+                "startDate": start_ms,
+                "endDate": end_ms,
+                "addType": 2,  # 2 = via Wi-Fi gateway
+                "date": int(time.time() * 1000),
+            },
+            timeout=25,
+        )
+        data = resp.json()
+        if data.get("errcode"):
+            raise RuntimeError(f"TTLock errcode={data.get('errcode')}: {data.get('errmsg')}")
+        return data
+
+
+ttlock_client = TTLockClient()
+
+
+def extract_greeting_name(full_name: str) -> str:
+    """Из 'Иванов Иван Петрович' возвращает 'Иван Петрович'."""
+    parts = [x.strip() for x in (full_name or "").split() if x.strip()]
+    if len(parts) >= 3:
+        return f"{parts[1]} {parts[2]}"
+    if len(parts) == 2:
+        return parts[1]
+    return parts[0] if parts else "гость"
+
+
+def build_ttlock_period_ms(checkin_str: str, checkout_str: str) -> tuple[int, int, str, str]:
+    ci_dt = parse_date(checkin_str)
+    co_dt = parse_date(checkout_str)
+    if not ci_dt or not co_dt:
+        raise ValueError("Некорректные даты заезда/выезда для TTLock")
+    ci_h, ci_m = map(int, LANDLORD["checkin_time"].split(":"))
+    co_h, co_m = map(int, LANDLORD["checkout_time"].split(":"))
+    start_dt = ci_dt.replace(hour=ci_h, minute=ci_m, tzinfo=UFA_TZ) - timedelta(minutes=TTLOCK_BEFORE_CHECKIN_MIN)
+    end_dt = co_dt.replace(hour=co_h, minute=co_m, tzinfo=UFA_TZ) + timedelta(minutes=TTLOCK_AFTER_CHECKOUT_MIN)
+    return (
+        int(start_dt.timestamp() * 1000),
+        int(end_dt.timestamp() * 1000),
+        start_dt.strftime("%d.%m.%Y %H:%M"),
+        end_dt.strftime("%d.%m.%Y %H:%M"),
+    )
+
+
+def generate_guest_passcode_for_locks(
+    lock_ids: List[int],
+    phone: str,
+    full_name: str,
+    checkin_str: str,
+    checkout_str: str,
+) -> tuple[str, str, str]:
+    """Создаёт единый 4-значный код (последние 4 цифры телефона, либо случайный при отказе замка)."""
+    digits = re.sub(r"\D", "", phone or "")
+    candidates: List[str] = []
+    if len(digits) >= 4:
+        candidates.append(digits[-4:])
+    for _ in range(3):
+        rnd = f"{random.randint(1000, 9999)}"
+        if rnd not in candidates:
+            candidates.append(rnd)
+
+    start_ms, end_ms, start_label, end_label = build_ttlock_period_ms(checkin_str, checkout_str)
+    last_err: Optional[Exception] = None
+    for code_candidate in candidates:
+        all_ok = True
+        for lock_id in lock_ids:
+            try:
+                ttlock_client.add_period_passcode(
+                    lock_id=lock_id,
+                    passcode=code_candidate,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    name=f"{full_name[:25]} {checkin_str}",
+                )
+            except Exception as exc:
+                last_err = exc
+                logger.warning("Не удалось создать код %s на замке %s: %s", code_candidate, lock_id, exc)
+                all_ok = False
+                break
+        if all_ok:
+            return code_candidate, start_label, end_label
+    raise RuntimeError(str(last_err or "Не удалось создать код на замке TTLock"))
+
+
+# ==============================================================================
+# ПОИСК КИРИЛЛИЧЕСКОГО ШРИФТА ДЛЯ PDF
+# ==============================================================================
+def register_cyrillic_fonts() -> tuple[str, str]:
+    """Ищет системный TTF-шрифт с поддержкой кириллицы (Windows / Linux / macOS)."""
+    candidates = [
+        # Windows
+        (r"C:\Windows\Fonts\arial.ttf", r"C:\Windows\Fonts\arialbd.ttf"),
+        (r"C:\Windows\Fonts\calibri.ttf", r"C:\Windows\Fonts\calibrib.ttf"),
+        # Linux
+        (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ),
+        (
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        ),
+        # macOS
+        (
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        ),
+    ]
+    for regular_path, bold_path in candidates:
+        if os.path.exists(regular_path):
+            pdfmetrics.registerFont(TTFont("DocFont", regular_path))
+            if os.path.exists(bold_path):
+                pdfmetrics.registerFont(TTFont("DocFont-Bold", bold_path))
+                return "DocFont", "DocFont-Bold"
+            return "DocFont", "DocFont"
+    # Если системных шрифтов нет (например, в Docker-контейнере Bothost), скачиваем DejaVuSans локально
+    fonts_dir = Path(__file__).resolve().parent / "fonts"
+    fonts_dir.mkdir(parents=True, exist_ok=True)
+    reg_local = fonts_dir / "DejaVuSans.ttf"
+    bold_local = fonts_dir / "DejaVuSans-Bold.ttf"
+    base_url = "https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf"
+    if not reg_local.exists():
+        r = requests.get(f"{base_url}/DejaVuSans.ttf", timeout=30)
+        r.raise_for_status()
+        reg_local.write_bytes(r.content)
+    if not bold_local.exists():
+        r = requests.get(f"{base_url}/DejaVuSans-Bold.ttf", timeout=30)
+        r.raise_for_status()
+        bold_local.write_bytes(r.content)
+    pdfmetrics.registerFont(TTFont("DocFont", str(reg_local)))
+    pdfmetrics.registerFont(TTFont("DocFont-Bold", str(bold_local)))
+    return "DocFont", "DocFont-Bold"
+
+
+FONT_REGULAR, FONT_BOLD = register_cyrillic_fonts()
+
+
+# ==============================================================================
+# ГЕНЕРАЦИЯ ЗАПОЛНЕННОГО PDF-ДОГОВОРА
+# ==============================================================================
+def build_contract_pdf(data: Dict[str, Any], out_path: Path, signed: bool = False) -> Path:
+    """Создаёт заполненный PDF-договор найма жилого помещения с правилами проживания."""
+    apt = APARTMENTS[data["apt_id"]]
+    contract_date = datetime.now().strftime("%d.%m.%Y")
+
+    doc = SimpleDocTemplate(
+        str(out_path),
+        pagesize=A4,
+        leftMargin=16 * mm,
+        rightMargin=16 * mm,
+        topMargin=14 * mm,
+        bottomMargin=14 * mm,
+    )
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "TitleRu",
+        parent=styles["Normal"],
+        fontName=FONT_BOLD,
+        fontSize=12.5,
+        leading=15,
+        alignment=1,
+        spaceAfter=4,
+    )
+    subtitle_style = ParagraphStyle(
+        "SubRu",
+        parent=styles["Normal"],
+        fontName=FONT_REGULAR,
+        fontSize=9.5,
+        leading=12,
+        alignment=1,
+        textColor=colors.HexColor("#444444"),
+        spaceAfter=8,
+    )
+    h_style = ParagraphStyle(
+        "HeadingRu",
+        parent=styles["Normal"],
+        fontName=FONT_BOLD,
+        fontSize=10,
+        leading=13,
+        spaceBefore=6,
+        spaceAfter=3,
+    )
+    p_style = ParagraphStyle(
+        "BodyRu",
+        parent=styles["Normal"],
+        fontName=FONT_REGULAR,
+        fontSize=9.2,
+        leading=12.2,
+        spaceAfter=3,
+    )
+    table_label = ParagraphStyle(
+        "TblLabel",
+        parent=p_style,
+        fontName=FONT_BOLD,
+        fontSize=8.8,
+        leading=11,
+        spaceAfter=0,
+    )
+    table_val = ParagraphStyle(
+        "TblVal",
+        parent=p_style,
+        fontName=FONT_REGULAR,
+        fontSize=8.8,
+        leading=11,
+        spaceAfter=0,
+    )
+
+    story: List[Any] = []
+    story.append(
+        Paragraph(
+            f"ДОГОВОР КРАТКОСРОЧНОГО НАЙМА ЖИЛОГО ПОМЕЩЕНИЯ ({apt['title']})",
+            title_style,
+        )
+    )
+    story.append(Paragraph(f"г. Уфа &nbsp;&nbsp;&nbsp;|&nbsp;&nbsp;&nbsp; {contract_date}", subtitle_style))
+
+    # Таблица основных параметров бронирования
+    summary_rows = [
+        [
+            Paragraph("Наймодатель:", table_label),
+            Paragraph(
+                f"{LANDLORD['name']}, ИНН {LANDLORD['inn']}, тел. {LANDLORD['phone']}",
+                table_val,
+            ),
+        ],
+        [
+            Paragraph("Наниматель (Гость):", table_label),
+            Paragraph(
+                f"{data['full_name']}<br/>Паспорт: {data.get('passport', '—')}",
+                table_val,
+            ),
+        ],
+        [
+            Paragraph("Объект найма:", table_label),
+            Paragraph(f"{apt['address']} ({apt['title']})", table_val),
+        ],
+        [
+            Paragraph("Заезд / Выезд:", table_label),
+            Paragraph(
+                f"Заезд: {data['checkin_date']} с {LANDLORD['checkin_time']} &nbsp;|&nbsp; "
+                f"Выезд: {data['checkout_date']} до {LANDLORD['checkout_time']}",
+                table_val,
+            ),
+        ],
+        [
+            Paragraph("Сервис бронирования:", table_label),
+            Paragraph(data["booking_source"], table_val),
+        ],
+        [
+            Paragraph("Стоимость проживания:", table_label),
+            Paragraph(f"{data['price']} руб.", table_val),
+        ],
+    ]
+
+    summary_table = Table(summary_rows, colWidths=[48 * mm, 130 * mm])
+    summary_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#F3F5F8")),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+    story.append(summary_table)
+    story.append(Spacer(1, 5))
+
+    sections = [
+        (
+            "1. ПРЕДМЕТ ДОГОВОРА И СРОК НАЙМА",
+            [
+                f"1.1. Наймодатель предоставляет Нанимателю за плату во временное владение и пользование "
+                f"для временного проживания жилое помещение, расположенное по адресу: {apt['address']} "
+                f"(далее — «Квартира»), а Наниматель обязуется своевременно вносить плату и соблюдать условия договора.",
+                f"1.2. Срок найма: с {data['checkin_date']} (время заезда с {LANDLORD['checkin_time']}) "
+                f"по {data['checkout_date']} (расчётный час выезда до {LANDLORD['checkout_time']}).",
+                "1.3. Ранний заезд и поздний выезд согласовываются с Наймодателем заранее при наличии возможности.",
+            ],
+        ),
+        (
+            "2. ПОРЯДОК РАСЧЁТОВ",
+            [
+                f"2.1. Общая стоимость проживания за весь период найма по бронированию через сервис "
+                f"«{data['booking_source']}» составляет {data['price']} рублей.",
+                "2.2. Оплата производится в порядке и сроки, предусмотренные условиями бронирования. "
+                "При необходимости Наймодатель вправе запросить страховой депозит за сохранность имущества, "
+                "который возвращается после выезда и проверки квартиры.",
+            ],
+        ),
+        (
+            "3. ПРАВА, ОБЯЗАННОСТИ И ПРАВИЛА ПРОЖИВАНИЯ",
+            [
+                "3.1. Наниматель обязуется использовать Квартиру исключительно для личного проживания, "
+                "поддерживать чистоту и бережно относиться к мебели, бытовой технике и отделке.",
+                "3.2. В Квартире и на балконе строго запрещено: курение сигарет, вейпов, кальянов и любых "
+                "дымных/паровых устройств; проведение вечеринок, шумных мероприятий и распитие спиртных напитков "
+                "с нарушением тишины; проживание с животными без предварительного письменного согласования.",
+                "3.3. Наниматель обязан соблюдать режим тишины с 23:00 до 08:00, а также не допускать в Квартиру "
+                "посторонних лиц сверх согласованного при бронировании количества гостей.",
+                "3.4. При выезде Наниматель обязуется выключить свет, воду, электроприборы, закрыть окна и входную дверь.",
+            ],
+        ),
+        (
+            "4. ОТВЕТСТВЕННОСТЬ СТОРОН И ЗАКЛЮЧИТЕЛЬНЫЕ ПОЛОЖЕНИЯ",
+            [
+                "4.1. Наниматель несёт материальную ответственность за ущерб, причинённый Квартире, имуществу "
+                "или общедомовому имуществу по вине Нанимателя или приглашённых им лиц.",
+                "4.2. При грубом нарушении правил проживания (курение, шум в ночное время, вечеринки, превышение "
+                "числа гостей) Наймодатель вправе досрочно расторгнуть договор без возврата оплаты за неиспользованные сутки.",
+                (
+                    "4.3. Настоящий договор составлен в электронной форме и подписан Нанимателем простой электронной "
+                    "подписью (ПЭП) в мессенджере MAX с подтверждением номера телефона."
+                    if signed
+                    else "4.3. Настоящий договор составлен в электронной форме и подтверждается Нанимателем в мессенджере MAX "
+                    "путём передачи данных и нажатия кнопки подтверждения / заселения в Квартиру."
+                ),
+                "4.4. Настоящий договор является акцептом публичной оферты Наймодателя. Наниматель подтверждает "
+                "согласие на обработку персональных данных (ФИО, паспортные данные, фото разворота паспорта, "
+                "контактный телефон) в соответствии с ФЗ № 152-ФЗ «О персональных данных» в целях заключения "
+                "и исполнения договора найма и идентификации при заселении.",
+            ],
+        ),
+    ]
+
+    for heading, paragraphs in sections:
+        story.append(Paragraph(heading, h_style))
+        for item in paragraphs:
+            story.append(Paragraph(item, p_style))
+
+    story.append(Spacer(1, 8))
+    sign_table = Table(
+        [
+            [
+                Paragraph(
+                    f"<b>НАЙМОДАТЕЛЬ:</b><br/>{LANDLORD['short_name']}<br/>"
+                    f"ИНН {LANDLORD['inn']}<br/>Тел.: {LANDLORD['phone']}",
+                    table_val,
+                ),
+                Paragraph(
+                    (
+                        f"<b>НАНИМАТЕЛЬ:</b><br/>{data['full_name']}<br/>"
+                        f"Паспорт: {data.get('passport', '—')}<br/>"
+                        f"Тел.: {data.get('signed_phone', '—')}<br/>"
+                        f"Подписано ПЭП в MAX: {data.get('signed_at', contract_date)}"
+                        if signed
+                        else f"<b>НАНИМАТЕЛЬ:</b><br/>{data['full_name']}<br/>"
+                        f"Паспорт: {data.get('passport', '—')}<br/>"
+                        f"Бронирование: {data['booking_source']}<br/>"
+                        f"Дата составления: {contract_date}"
+                    ),
+                    table_val,
+                ),
+            ]
+        ],
+        colWidths=[89 * mm, 89 * mm],
+    )
+    sign_table.setStyle(
+        TableStyle(
+            [
+                ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+            ]
+        )
+    )
+    story.append(sign_table)
+
+    if signed:
+        story.append(Spacer(1, 6))
+        stamp_style = ParagraphStyle(
+            "StampStyle",
+            parent=table_val,
+            fontSize=8.3,
+            leading=10.5,
+            textColor=colors.HexColor("#14532D"),
+        )
+        stamp_table = Table(
+            [
+                [
+                    Paragraph(
+                        f"<b>ШТАМП ПРОСТОЙ ЭЛЕКТРОННОЙ ПОДПИСИ (ПЭП)</b><br/>"
+                        f"Подписант: {data['full_name']} &nbsp;|&nbsp; "
+                        f"Телефон (подтверждён в MAX): {data.get('signed_phone', '—')}<br/>"
+                        f"ID пользователя MAX: {data.get('signed_user_id', '—')} &nbsp;|&nbsp; "
+                        f"Дата и время подписания: {data.get('signed_at', '')}<br/>"
+                        f"Акцепт оферты и согласие на ПДн (152-ФЗ): {data.get('consent_accepted_at', data.get('signed_at', ''))}",
+                        stamp_style,
+                    )
+                ]
+            ],
+            colWidths=[178 * mm],
+        )
+        stamp_table.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F0FDF4")),
+                    ("BOX", (0, 0), (-1, -1), 0.8, colors.HexColor("#16A34A")),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                ]
+            )
+        )
+        story.append(stamp_table)
+
+    doc.build(story)
+    return out_path
+
+
+# ==============================================================================
+# КЛИЕНТ MAX BOT API (platform-api2.max.ru)
+# ==============================================================================
+def parse_date(raw_text: str) -> Optional[datetime]:
+    """Парсит дату в формате ДД.ММ.ГГГГ (или Д.М.ГГГГ, с точкой/слешем/дефисом)."""
+    cleaned = raw_text.strip().replace("/", ".").replace("-", ".")
+    match = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{2,4})$", cleaned)
+    if not match:
+        return None
+    day, month, year = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    if year < 100:
+        year += 2000
+    try:
+        return datetime(year, month, day)
+    except ValueError:
+        return None
+
+
+OFFER_FULL_TEXT = (
+    "ПУБЛИЧНАЯ ОФЕРТА И СОГЛАСИЕ НА ОБРАБОТКУ ПЕРСОНАЛЬНЫХ ДАННЫХ\n\n"
+    f"1. Оператор ПДн и Наймодатель: {LANDLORD['name']}, ИНН {LANDLORD['inn']}, тел. {LANDLORD['phone']}.\n"
+    "2. Предмет оферты: заключение договора краткосрочного найма жилого помещения на условиях, "
+    "указанных в формируемом договоре (заезд с 14:00, выезд до 12:00, запрет курения и вечеринок, "
+    "режим тишины с 23:00 до 08:00). Акцептом оферты является нажатие кнопки согласия и подписание договора ПЭП в MAX.\n"
+    "3. Персональные данные: ФИО, серия и номер паспорта, фото разворота паспорта, номер телефона, "
+    "даты заезда/выезда и ID пользователя MAX.\n"
+    "4. Цель обработки (ст. 6 и ст. 9 ФЗ № 152-ФЗ): идентификация Нанимателя при заселении, "
+    "заключение и исполнение договора краткосрочного найма жилого помещения.\n"
+    "5. Срок и отзыв: данные обрабатываются до полного исполнения обязательств по договору и окончания "
+    "проживания. Согласие может быть отозвано путём обращения к Наймодателю по телефону или в мессенджере MAX."
+)
+
+
+def normalize_price(raw_text: str) -> Optional[str]:
+    digits = re.sub(r"[^\d.,]", "", raw_text).replace(",", ".")
+    if not digits:
+        return None
+    try:
+        val = float(digits)
+        if val <= 0:
+            return None
+        return f"{int(val):,}".replace(",", " ") if val.is_integer() else f"{val:,.2f}".replace(",", " ")
+    except ValueError:
+        return None
+
+
+# ==============================================================================
+# КЛИЕНТ TELEGRAM BOT API (Long Polling, без сторонних фреймворков)
+# ==============================================================================
+class TelegramBotClient:
+    def __init__(self, token: str):
+        self.token = token
+        self.base_url = f"https://api.telegram.org/bot{token}"
+        self.session = requests.Session()
+
+    def _post(self, method: str, data: Optional[Dict[str, Any]] = None, files: Optional[Dict[str, Any]] = None, timeout: int = 35) -> Dict[str, Any]:
+        url = f"{self.base_url}/{method}"
+        resp = self.session.post(url, data=data or {}, files=files, timeout=timeout)
+        try:
+            payload = resp.json()
+        except Exception:
+            resp.raise_for_status()
+            return {}
+        if not payload.get("ok"):
+            desc = payload.get("description") or resp.text
+            logger.warning("Telegram API %s error: %s", method, desc)
+            raise RuntimeError(f"Telegram API {method}: {desc}")
+        return payload
+
+    def get_updates(self, offset: Optional[int] = None, timeout: int = 30) -> List[Dict[str, Any]]:
+        data: Dict[str, Any] = {"timeout": timeout}
+        if offset is not None:
+            data["offset"] = offset
+        res = self._post("getUpdates", data=data, timeout=timeout + 15)
+        return res.get("result") or []
+
+    def answer_callback(self, callback_query_id: str, text: str = "") -> None:
+        data: Dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            data["text"] = text
+        try:
+            self._post("answerCallbackQuery", data=data, timeout=10)
+        except Exception as exc:
+            logger.warning("answerCallbackQuery error: %s", exc)
+
+    def _inline_markup(self, buttons: Optional[List[List[Dict[str, str]]]]) -> Optional[str]:
+        if not buttons:
+            return None
+        rows = []
+        for row in buttons:
+            r = []
+            for b in row:
+                if b.get("url"):
+                    r.append({"text": b["text"], "url": b["url"]})
+                else:
+                    r.append({"text": b["text"], "callback_data": b.get("payload") or b.get("callback_data", "")})
+            rows.append(r)
+        return json.dumps({"inline_keyboard": rows}, ensure_ascii=False)
+
+    def send_message(
+        self,
+        user_id: int,
+        text: str,
+        buttons: Optional[List[List[Dict[str, str]]]] = None,
+        reply_markup: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        # Telegram limit is 4096 chars per message
+        if len(text) > 4000:
+            chunks = [text[i:i + 3900] for i in range(0, len(text), 3900)]
+            for ch in chunks[:-1]:
+                self._post("sendMessage", data={"chat_id": user_id, "text": ch})
+            text = chunks[-1]
+
+        data: Dict[str, Any] = {"chat_id": user_id, "text": text, "disable_web_page_preview": "true"}
+        if reply_markup is not None:
+            data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+        else:
+            mk = self._inline_markup(buttons)
+            if mk:
+                data["reply_markup"] = mk
+        return self._post("sendMessage", data=data)
+
+    def send_photo(
+        self,
+        user_id: int,
+        photo: Any,
+        caption: str = "",
+        buttons: Optional[List[List[Dict[str, str]]]] = None,
+        reply_markup: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        data: Dict[str, Any] = {"chat_id": user_id}
+        if caption:
+            data["caption"] = caption[:1024]
+        if reply_markup is not None:
+            data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+        else:
+            mk = self._inline_markup(buttons)
+            if mk:
+                data["reply_markup"] = mk
+        if isinstance(photo, Path):
+            with photo.open("rb") as f:
+                return self._post("sendPhoto", data=data, files={"photo": (photo.name, f, "image/png")}, timeout=60)
+        data["photo"] = str(photo)
+        return self._post("sendPhoto", data=data, timeout=60)
+
+    def send_video(self, user_id: int, file_id: str, caption: str = "") -> Dict[str, Any]:
+        data: Dict[str, Any] = {"chat_id": user_id, "video": file_id}
+        if caption:
+            data["caption"] = caption[:1024]
+        return self._post("sendVideo", data=data, timeout=60)
+
+    def send_document(
+        self,
+        user_id: int,
+        document: Any,
+        caption: str = "",
+        buttons: Optional[List[List[Dict[str, str]]]] = None,
+        reply_markup: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        data: Dict[str, Any] = {"chat_id": user_id}
+        if caption:
+            data["caption"] = caption[:1024]
+        if reply_markup is not None:
+            data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+        else:
+            mk = self._inline_markup(buttons)
+            if mk:
+                data["reply_markup"] = mk
+        if isinstance(document, Path):
+            with document.open("rb") as f:
+                return self._post("sendDocument", data=data, files={"document": (document.name, f)}, timeout=60)
+        data["document"] = str(document)
+        return self._post("sendDocument", data=data, timeout=60)
+
+
+_COLLAGE_FILE_ID_CACHE: Optional[str] = None
+
+
+def start_apartment_menu(bot: TelegramBotClient, user_id: int, first_name: str = "", edit_mode: bool = False) -> None:
+    global _COLLAGE_FILE_ID_CACHE
+    if not edit_mode:
+        USER_SESSIONS.pop(user_id, None)
+    greeting = f"Здравствуйте, {first_name}!\n\n" if first_name else "Здравствуйте!\n\n"
+    text = (
+        greeting
+        + "Выберите вашу квартиру по фото, чтобы оформить договор и получить инструкцию по заселению:"
+        if not edit_mode
+        else "Выберите квартиру:"
+    )
+    btn_labels = {
+        "1": "1. Жквартира (Пархоменко, 156Ж)",
+        "2": "2. Жстудия (Пархоменко, 156Ж)",
+        "3": "3. Grand&Grand (Ибрагимова, 90/2)",
+        "4": "4. Черника (Пархоменко, 156А)",
+        "5": "5. Оливка (Пархоменко, 156А)",
+    }
+    buttons = [
+        [{"type": "callback", "text": btn_labels.get(apt_id, apt["title"]), "payload": f"apt:{apt_id}"}]
+        for apt_id, apt in APARTMENTS.items()
+    ]
+    if not edit_mode and COLLAGE_PATH.exists():
+        try:
+            photo_arg: Any = _COLLAGE_FILE_ID_CACHE if _COLLAGE_FILE_ID_CACHE else COLLAGE_PATH
+            res = bot.send_photo(user_id=user_id, photo=photo_arg, caption=text, buttons=buttons)
+            if not _COLLAGE_FILE_ID_CACHE:
+                photos = (res.get("result") or {}).get("photo") or []
+                if photos:
+                    _COLLAGE_FILE_ID_CACHE = photos[-1].get("file_id")
+            return
+        except Exception as exc:
+            logger.warning("Не удалось отправить коллаж: %s", exc)
+    bot.send_message(user_id=user_id, text=text, buttons=buttons)
+
+
+def show_offer_and_consent(bot: TelegramBotClient, user_id: int, apt_id: str) -> None:
+    apt = APARTMENTS[apt_id]
+    USER_SESSIONS[user_id] = {"apt_id": apt_id, "step": "consent", "edit_mode": False}
+    buttons = [
+        [{"type": "callback", "text": "Принимаю оферту и согласие", "payload": "consent:accept"}],
+        [{"type": "callback", "text": "Полный текст оферты и ПДн", "payload": "consent:full"}],
+    ]
+    bot.send_message(
+        user_id=user_id,
+        text=(
+            f"Вы выбрали: {apt['title']} ({apt['address']}).\n\n"
+            "Перед заполнением договора ознакомьтесь с Публичной офертой и Согласием на обработку "
+            "персональных данных (152-ФЗ) для ИП Канунников В.С. (ИНН 771001284350).\n\n"
+            "Нажимая кнопку ниже, вы подтверждаете согласие с условиями оферты и обработку ФИО, "
+            "паспортных данных и номера телефона для оформления договора найма."
+        ),
+        buttons=buttons,
+    )
+
+
+def ask_full_name(bot: TelegramBotClient, user_id: int, apt_id: str, consent_accepted_at: str = "") -> None:
+    apt = APARTMENTS[apt_id]
+    USER_SESSIONS[user_id] = {
+        "apt_id": apt_id,
+        "step": "full_name",
+        "edit_mode": False,
+        "consent_accepted_at": consent_accepted_at,
+    }
+    bot.send_message(
+        user_id=user_id,
+        text=(
+            f"Квартира: {apt['title']} ({apt['address']}).\n\n"
+            "Шаг 1 из 7. Введите ваши ФИО полностью (например: Иванов Иван Иванович):"
+        ),
+    )
+
+
+def show_booking_source_buttons(bot: TelegramBotClient, user_id: int, is_edit: bool = False) -> None:
+    buttons = [[{"type": "callback", "text": src, "payload": f"src:{src}"}] for src in BOOKING_SOURCES]
+    prefix = "Выберите новый сервис бронирования:" if is_edit else "Шаг 6 из 7. Выберите сервис, через который вы бронировали квартиру:"
+    bot.send_message(user_id=user_id, text=prefix, buttons=buttons)
+
+
+def show_confirmation(bot: TelegramBotClient, user_id: int, session: Dict[str, Any]) -> None:
+    apt = APARTMENTS[session["apt_id"]]
+    session["step"] = "confirm"
+    session["edit_mode"] = False
+    summary = (
+        "Проверьте, пожалуйста, данные для договора:\n\n"
+        f"• Квартира: {apt['title']} ({apt['address']})\n"
+        f"• ФИО: {session['full_name']}\n"
+        f"• Паспорт: {session.get('passport', '—')}\n"
+        f"• Фото паспорта: {'прикреплено' if session.get('passport_photo_id') else 'не прикреплено'}\n"
+        f"• Дата заезда: {session['checkin_date']} (с {LANDLORD['checkin_time']})\n"
+        f"• Дата выезда: {session['checkout_date']} (до {LANDLORD['checkout_time']})\n"
+        f"• Сервис бронирования: {session['booking_source']}\n"
+        f"• Стоимость проживания: {session['price']} руб.\n\n"
+        "Всё верно?"
+    )
+    buttons = [
+        [{"type": "callback", "text": "Сформировать договор PDF", "payload": "confirm:yes"}],
+        [
+            {"type": "callback", "text": "Изменить поле", "payload": "confirm:edit_menu"},
+            {"type": "callback", "text": "Заполнить заново", "payload": "confirm:restart"},
+        ],
+    ]
+    bot.send_message(user_id=user_id, text=summary, buttons=buttons)
+
+
+def show_edit_menu(bot: TelegramBotClient, user_id: int) -> None:
+    buttons = [
+        [
+            {"type": "callback", "text": "Квартира", "payload": "edit:apt"},
+            {"type": "callback", "text": "ФИО", "payload": "edit:full_name"},
+        ],
+        [
+            {"type": "callback", "text": "Паспорт", "payload": "edit:passport"},
+            {"type": "callback", "text": "Стоимость", "payload": "edit:price"},
+        ],
+        [
+            {"type": "callback", "text": "Дата заезда", "payload": "edit:checkin_date"},
+            {"type": "callback", "text": "Дата выезда", "payload": "edit:checkout_date"},
+        ],
+        [
+            {"type": "callback", "text": "Сервис", "payload": "edit:booking_source"},
+            {"type": "callback", "text": "Фото паспорта", "payload": "edit:passport_photo"},
+        ],
+        [{"type": "callback", "text": "Назад к проверке", "payload": "edit:back"}],
+    ]
+    bot.send_message(user_id=user_id, text="Какое поле вы хотите изменить?", buttons=buttons)
+
+
+def finalize_contract(bot: TelegramBotClient, user_id: int, session: Dict[str, Any]) -> None:
+    apt = APARTMENTS[session["apt_id"]]
+    safe_name = re.sub(r"[^0-9A-Za-zА-Яа-яЁё_-]+", "_", session["full_name"]).strip("_")
+    pdf_path = OUTPUT_DIR / f"tg_dogovor_kv{session['apt_id']}_{safe_name}_{int(time.time())}.pdf"
+    build_contract_pdf(session, pdf_path, signed=False)
+    session["step"] = "awaiting_signature"
+
+    bot.send_document(
+        user_id=user_id,
+        document=pdf_path,
+        caption=(
+            f"Черновик договора найма квартиры «{apt['title']}» готов!\n\n"
+            "Ознакомьтесь с документом и нажмите кнопку «📱 Подписать (подтвердить номер)» ниже "
+            "для подписания простой электронной подписью (ПЭП)."
+        ),
+        reply_markup={
+            "keyboard": [
+                [{"text": "📱 Подписать (подтвердить номер)", "request_contact": True}],
+            ],
+            "resize_keyboard": True,
+            "one_time_keyboard": True,
+        },
+    )
+
+
+def complete_signature(bot: TelegramBotClient, user_id: int, session: Dict[str, Any], phone: str) -> None:
+    apt = APARTMENTS[session["apt_id"]]
+    session["phone"] = phone
+    session["signed_at"] = datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M:%S")
+    safe_name = re.sub(r"[^0-9A-Za-zА-Яа-яЁё_-]+", "_", session["full_name"]).strip("_")
+    signed_pdf_path = OUTPUT_DIR / f"tg_dogovor_kv{session['apt_id']}_{safe_name}_signed_{int(time.time())}.pdf"
+    build_contract_pdf(session, signed_pdf_path, signed=True)
+
+    bot.send_document(
+        user_id=user_id,
+        document=signed_pdf_path,
+        caption=(
+            "Договор подписан простой электронной подписью и отправлен администратору на проверку!\n"
+            "Как только администратор подтвердит договор, вам придёт код от двери и инструкция прямо в этот чат."
+        ),
+        reply_markup={"remove_keyboard": True},
+    )
+
+    if ADMIN_USER_ID.isdigit():
+        admin_id = int(ADMIN_USER_ID)
+        if session.get("passport_photo_id"):
+            try:
+                p_caption = f"Фото разворота паспорта: {session['full_name']} (паспорт {session.get('passport', '—')})"
+                if session.get("passport_photo_type") == "document":
+                    bot.send_document(user_id=admin_id, document=session["passport_photo_id"], caption=p_caption)
+                else:
+                    bot.send_photo(user_id=admin_id, photo=session["passport_photo_id"], caption=p_caption)
+            except Exception as exc:
+                logger.warning("Не удалось отправить фото паспорта админу: %s", exc)
+
+        admin_text = (
+            "Подписанный договор на проверку:\n"
+            f"• Квартира: {apt['title']} ({apt['address']})\n"
+            f"• ФИО: {session['full_name']}\n"
+            f"• Паспорт: {session.get('passport', '—')}\n"
+            f"• Телефон: {phone}\n"
+            f"• Даты: {session['checkin_date']} — {session['checkout_date']}\n"
+            f"• Сервис: {session['booking_source']} | Сумма: {session['price']} руб.\n"
+            f"• Подписан ПЭП: {session['signed_at']}"
+        )
+        admin_buttons = [
+            [
+                {"type": "callback", "text": "Одобрить договор", "payload": f"admin:approve:{user_id}"},
+                {"type": "callback", "text": "Отклонить", "payload": f"admin:reject:{user_id}"},
+            ]
+        ]
+        try:
+            bot.send_document(user_id=admin_id, document=signed_pdf_path, caption=admin_text, buttons=admin_buttons)
+        except Exception as exc:
+            logger.warning("Не удалось отправить подписанный договор админу: %s", exc)
+
+    PENDING_APPROVALS[user_id] = {
+        "apt_id": session["apt_id"],
+        "full_name": session["full_name"],
+        "phone": phone,
+        "checkin_date": session["checkin_date"],
+        "checkout_date": session["checkout_date"],
+        "booking_source": session.get("booking_source", ""),
+    }
+    USER_SESSIONS.pop(user_id, None)
+
+
+def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
+    # 1. Нажатие inline-кнопки (callback_query)
+    if "callback_query" in upd:
+        cq = upd["callback_query"]
+        cb_id = cq.get("id", "")
+        from_user = cq.get("from") or {}
+        user_id = from_user.get("id")
+        payload = cq.get("data") or ""
+        if cb_id:
+            bot.answer_callback(cb_id)
+        if not user_id:
+            return
+        logger.info("Callback от user_id=%s: %s", user_id, payload)
+
+        session = USER_SESSIONS.get(user_id)
+        is_admin = ADMIN_USER_ID.isdigit() and str(user_id) == ADMIN_USER_ID
+
+        if payload.startswith("apt:"):
+            apt_id = payload.split(":", 1)[1]
+            if apt_id in APARTMENTS:
+                if session and session.get("edit_mode"):
+                    session["apt_id"] = apt_id
+                    show_confirmation(bot, user_id, session)
+                else:
+                    show_offer_and_consent(bot, user_id, apt_id)
+        elif payload == "consent:full":
+            bot.send_message(
+                user_id=user_id,
+                text=OFFER_FULL_TEXT,
+                buttons=[[{"type": "callback", "text": "Принимаю оферту и согласие", "payload": "consent:accept"}]],
+            )
+        elif payload == "consent:accept":
+            if session and session.get("apt_id"):
+                ask_full_name(bot, user_id, session["apt_id"], consent_accepted_at=datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M:%S"))
+        elif payload.startswith("src:"):
+            chosen_source = payload.split(":", 1)[1]
+            if session and session.get("step") == "booking_source":
+                if chosen_source == "Другой сервис":
+                    bot.send_message(user_id=user_id, text="Напишите название сервиса бронирования:")
+                    return
+                session["booking_source"] = chosen_source
+                if session.get("edit_mode"):
+                    show_confirmation(bot, user_id, session)
+                else:
+                    session["step"] = "price"
+                    bot.send_message(
+                        user_id=user_id,
+                        text="Шаг 7 из 7. Укажите общую стоимость проживания в рублях (как в сервисе бронирования, например: 12000):",
+                    )
+        elif payload.startswith("admin:approve:"):
+            if not is_admin:
+                return
+            guest_id_str = payload.split(":", 2)[2]
+            if guest_id_str.isdigit():
+                guest_id = int(guest_id_str)
+                info = PENDING_APPROVALS.pop(guest_id, None)
+                if info:
+                    APPROVED_GUESTS[guest_id] = info
+                    apt_id = info.get("apt_id", "")
+                    apt_info = APARTMENTS.get(apt_id, {})
+                    greeting = extract_greeting_name(info.get("full_name", ""))
+                    msg_lines = [
+                        f"Здравствуйте, {greeting}! Администратор проверил и подтвердил ваш договор.",
+                        f"Добро пожаловать в «{apt_info.get('title', '')}»! 🎉",
+                    ]
+                    lock_ids = get_apartment_lock_ids(apt_id)
+                    if lock_ids and ttlock_client.is_configured:
+                        try:
+                            code, start_lbl, end_lbl = generate_guest_passcode_for_locks(
+                                lock_ids=lock_ids,
+                                phone=info.get("phone", ""),
+                                full_name=info.get("full_name", ""),
+                                checkin_str=info.get("checkin_date", ""),
+                                checkout_str=info.get("checkout_date", ""),
+                            )
+                            msg_lines.append(
+                                f"\n🔑 Ваш персональный код от двери: {code}#\n"
+                                f"(Обязательно нажмите решётку # в конце!)\n"
+                                f"Действует: {start_lbl} — {end_lbl}"
+                            )
+                            bot.send_message(
+                                user_id=user_id,
+                                text=(
+                                    f"✅ Договор одобрен, код TTLock создан: {code}#\n"
+                                    f"Гость: {info.get('full_name', '')} | Период: {start_lbl} — {end_lbl}"
+                                ),
+                            )
+                        except Exception as exc:
+                            logger.exception("Ошибка TTLock для гостя %s: %s", guest_id, exc)
+                            bot.send_message(
+                                user_id=user_id,
+                                text=f"⚠️ Договор одобрен, но не удалось создать код TTLock: {exc}\nПришлите гостю код вручную.",
+                            )
+
+                    bookings = load_bookings()
+                    bookings[str(guest_id)] = {
+                        **info,
+                        "checked_out": False,
+                        "reminded_morning": False,
+                        "reminded_late": False,
+                        "approved_at": datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M"),
+                    }
+                    save_bookings(bookings)
+
+                    instruction = CHECKIN_INSTRUCTIONS.get(apt_id, "")
+                    if instruction:
+                        msg_lines.append("\n" + instruction)
+                    msg_lines.append(
+                        "\n🔐 Когда освободите квартиру, пожалуйста, нажмите кнопку «✅ Я выехал» ниже — "
+                        "это сразу запустит проверку номера и ускорит возврат вашего залога!"
+                    )
+
+                    buttons = []
+                    if apt_id != "3":
+                        buttons.append([{"type": "callback", "text": "🔑 Запросить ссылку на домофон/шлагбаум", "payload": f"req_intercom:{apt_id}"}])
+                    buttons.append([{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}])
+                    bot.send_message(user_id=guest_id, text="\n".join(msg_lines), buttons=buttons)
+
+                    saved_videos = load_apartment_videos().get(apt_id, [])
+                    for idx, v in enumerate(saved_videos, start=1):
+                        try:
+                            cap = v.get("caption") or f"Видеоинструкция {idx}"
+                            vtype = v.get("type", "video")
+                            if vtype == "photo":
+                                bot.send_photo(user_id=guest_id, photo=v["file_id"], caption=cap)
+                            elif vtype == "document":
+                                bot.send_document(user_id=guest_id, document=v["file_id"], caption=cap)
+                            else:
+                                bot.send_video(user_id=guest_id, file_id=v["file_id"], caption=cap)
+                        except Exception as exc:
+                            logger.warning("Не удалось отправить видео %s гостю %s: %s", idx, guest_id, exc)
+                else:
+                    bot.send_message(user_id=guest_id, text="Администратор проверил и подтвердил ваш договор! Добро пожаловать!")
+        elif payload == "video:done":
+            if user_id in ADMIN_VIDEO_UPLOAD:
+                apt_id = ADMIN_VIDEO_UPLOAD.pop(user_id)
+                count = len(load_apartment_videos().get(apt_id, []))
+                bot.send_message(
+                    user_id=user_id,
+                    text=f"✅ Готово! Для «{APARTMENTS.get(apt_id, {}).get('title', apt_id)}» сохранено материалов: {count} шт.",
+                )
+        elif payload.startswith("guest:checkout:"):
+            apt_id = payload.split(":", 2)[2]
+            apt_info = APARTMENTS.get(apt_id, {})
+            bookings = load_bookings()
+            rec = bookings.get(str(user_id)) or APPROVED_GUESTS.get(user_id) or {}
+            if rec.get("checked_out"):
+                bot.send_message(user_id=user_id, text="Вы уже отметили выезд — проверка квартиры и возврат залога уже запущены! Спасибо!")
+                return
+            now_str = datetime.now(UFA_TZ).strftime("%H:%M")
+            if str(user_id) in bookings:
+                bookings[str(user_id)]["checked_out"] = True
+                bookings[str(user_id)]["checked_out_at"] = datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M")
+                bookings[str(user_id)]["review_due_ts"] = time.time() + 3600
+                bookings[str(user_id)]["review_sent"] = False
+                save_bookings(bookings)
+            greeting = extract_greeting_name(rec.get("full_name", ""))
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    f"Спасибо, {greeting}! Мы передали горничной, что квартира свободна — "
+                    "проверка номера и возврат вашего залога уже запущены. "
+                    "Будем рады видеть вас снова в iГости! 🙏"
+                ),
+            )
+            notify_text = (
+                f"🧹 Квартира свободна!\n"
+                f"• Квартира: {apt_info.get('title', apt_id)} ({apt_info.get('address', '')})\n"
+                f"• Гость: {rec.get('full_name', f'user_id={user_id}')}\n"
+                f"• Время выезда: {now_str}\n"
+                "Можно начинать уборку и подготовку к следующим гостям."
+            )
+            if CLEANER_USER_ID.isdigit():
+                try:
+                    bot.send_message(user_id=int(CLEANER_USER_ID), text=notify_text)
+                except Exception as exc:
+                    logger.warning("Не удалось уведомить горничную %s: %s", CLEANER_USER_ID, exc)
+            if ADMIN_USER_ID.isdigit():
+                try:
+                    bot.send_message(user_id=int(ADMIN_USER_ID), text=notify_text + f"\n• Телефон: {rec.get('phone', '—')}")
+                except Exception as exc:
+                    logger.warning("Не удалось уведомить админа о выезде: %s", exc)
+        elif payload.startswith("review:rate:"):
+            parts = payload.split(":")
+            if len(parts) < 4 or not parts[3].isdigit():
+                return
+            apt_id = parts[2]
+            score = int(parts[3])
+            apt_title = APARTMENTS.get(apt_id, {}).get("title", apt_id)
+            bookings = load_bookings()
+            rec = bookings.get(str(user_id)) or APPROVED_GUESTS.get(user_id) or {}
+            if str(user_id) in bookings:
+                bookings[str(user_id)]["review_score"] = score
+                save_bookings(bookings)
+            if score >= 5:
+                GUEST_FEEDBACK_PENDING.pop(user_id, None)
+                src_name = rec.get("booking_source", "")
+                src_hint = f"в сервисе «{src_name}»" if src_name and src_name not in {"Напрямую", "Другой сервис"} else "в сервисе по бронированию"
+                bot.send_message(
+                    user_id=user_id,
+                    text=(
+                        "Отличного Вам дня! Если вам понравилось проживание и вы хотите поделиться впечатлениями об этом, "
+                        f"просьба оставить положительный отзыв {src_hint} либо в Яндексе:\n"
+                        f"{YANDEX_REVIEWS_URL} 😉👍\n\n"
+                        "Заранее благодарю! 🙏\n"
+                        "Если хотите сэкономить на проживании 😉 — в следующий раз можете звонить или написать мне напрямую для бронирования: "
+                        "89273379436 Владимир, а также сможете сами оставить заявку или забронировать любую квартиру на нашем сайте:\n"
+                        "http://igosti.ru\n\n"
+                        "До новых встреч! 🤝"
+                    ),
+                )
+                if ADMIN_USER_ID.isdigit():
+                    bot.send_message(
+                        user_id=int(ADMIN_USER_ID),
+                        text=(
+                            f"🌟 Гость поставил оценку 5/5!\n"
+                            f"• Квартира: {apt_title}\n"
+                            f"• Гость: {rec.get('full_name', f'user_id={user_id}')}\n"
+                            f"• Телефон: {rec.get('phone', '—')}\n"
+                            f"• Сервис: {src_name or '—'}\n"
+                            "Отправлена просьба оставить отзыв (сервис / Яндекс Карты) и контакты для прямой брони."
+                        ),
+                    )
+            else:
+                GUEST_FEEDBACK_PENDING[user_id] = {
+                    "apt_id": apt_id,
+                    "score": score,
+                    "full_name": rec.get("full_name", f"user_id={user_id}"),
+                    "phone": rec.get("phone", "—"),
+                    "booking_source": rec.get("booking_source", "—"),
+                    "dates": f"{rec.get('checkin_date', '—')} — {rec.get('checkout_date', '—')}",
+                }
+                bot.send_message(
+                    user_id=user_id,
+                    text=(
+                        f"Спасибо за честную оценку ({score}/5) — для нас важно это знать. 🙏\n\n"
+                        f"Подскажите, пожалуйста, что мы можем улучшить в «{apt_title}» для повышения уровня сервиса? "
+                        "Ваше сообщение прочитает лично руководитель Владимир, и мы постараемся всё исправить."
+                    ),
+                    buttons=[[{"type": "callback", "text": "Пропустить", "payload": "review:skip"}]],
+                )
+        elif payload == "review:skip":
+            fb = GUEST_FEEDBACK_PENDING.pop(user_id, None)
+            bot.send_message(user_id=user_id, text="Понял, спасибо за оценку! Будем рады видеть вас снова в iГости. 🙏")
+            if fb and ADMIN_USER_ID.isdigit():
+                apt_title = APARTMENTS.get(fb["apt_id"], {}).get("title", fb["apt_id"])
+                bot.send_message(
+                    user_id=int(ADMIN_USER_ID),
+                    text=(
+                        f"📝 Гость поставил оценку {fb['score']}/5 (без комментария)\n"
+                        f"• Квартира: {apt_title}\n"
+                        f"• Гость: {fb['full_name']}\n"
+                        f"• Телефон: {fb['phone']}\n"
+                        f"• Сервис: {fb['booking_source']}\n"
+                        f"• Даты: {fb['dates']}"
+                    ),
+                )
+        elif payload.startswith("guest:late_checkout:"):
+            apt_id = payload.split(":", 2)[2]
+            apt_info = APARTMENTS.get(apt_id, {})
+            rec = load_bookings().get(str(user_id)) or APPROVED_GUESTS.get(user_id) or {}
+            bot.send_message(
+                user_id=user_id,
+                text="Передали ваш запрос администратору! Владимир скоро свяжется с вами по времени выезда или продлению.",
+            )
+            if ADMIN_USER_ID.isdigit():
+                bot.send_message(
+                    user_id=int(ADMIN_USER_ID),
+                    text=(
+                        f"⏰ Запрос на поздний выезд / продление!\n"
+                        f"• Квартира: {apt_info.get('title', apt_id)} ({apt_info.get('address', '')})\n"
+                        f"• Гость: {rec.get('full_name', f'user_id={user_id}')}\n"
+                        f"• Телефон: {rec.get('phone', '—')}\n"
+                        f"• Дата выезда: {rec.get('checkout_date', '—')}"
+                    ),
+                )
+        elif payload.startswith("req_intercom:"):
+            apt_id = payload.split(":", 1)[1]
+            apt_info = APARTMENTS.get(apt_id, {})
+            guest_info = APPROVED_GUESTS.get(user_id) or load_bookings().get(str(user_id)) or {}
+            bot.send_message(
+                user_id=user_id,
+                text="Запрос отправлен! Администратор в ближайшее время пришлёт вам свежую ссылку на домофон/шлагбаум.",
+            )
+            if ADMIN_USER_ID.isdigit():
+                bot.send_message(
+                    user_id=int(ADMIN_USER_ID),
+                    text=(
+                        f"🔑 Запрос на 24-часовую ссылку домофона/шлагбаума!\n"
+                        f"• Квартира: {apt_info.get('title', apt_id)} ({apt_info.get('address', '')})\n"
+                        f"• Гость: {guest_info.get('full_name', f'user_id={user_id}')}\n"
+                        f"• Телефон: {guest_info.get('phone', '—')}\n"
+                        f"• Даты: {guest_info.get('checkin_date', '—')} — {guest_info.get('checkout_date', '—')}"
+                    ),
+                    buttons=[[{"type": "callback", "text": "📤 Отправить ссылку гостю", "payload": f"admin:send_link:{user_id}:{apt_id}"}]],
+                )
+        elif payload.startswith("admin:send_link:"):
+            if not is_admin:
+                return
+            parts = payload.split(":")
+            if len(parts) < 4 or not parts[2].isdigit():
+                return
+            target_guest_id = int(parts[2])
+            target_apt_id = parts[3]
+            apt_title = APARTMENTS.get(target_apt_id, {}).get("title", target_apt_id)
+            guest_info = APPROVED_GUESTS.get(target_guest_id) or load_bookings().get(str(target_guest_id)) or {}
+            guest_name = guest_info.get("full_name", f"user_id={target_guest_id}")
+            ADMIN_LINK_REPLY[user_id] = {"guest_id": target_guest_id, "apt_id": target_apt_id, "guest_name": guest_name}
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    f"Вставьте и отправьте сюда ссылку на домофон/шлагбаум для гостя:\n"
+                    f"• {guest_name}\n"
+                    f"• Квартира: {apt_title}\n\n"
+                    "Следующее ваше сообщение бот автоматически перешлёт гостю в его чат."
+                ),
+                buttons=[[{"type": "callback", "text": "❌ Отмена", "payload": "admin:cancel_link"}]],
+            )
+        elif payload == "admin:cancel_link":
+            ADMIN_LINK_REPLY.pop(user_id, None)
+            bot.send_message(user_id=user_id, text="Отправка ссылки отменена.")
+        elif payload.startswith("admin:reject:"):
+            if not is_admin:
+                return
+            guest_id = payload.split(":", 2)[2]
+            if guest_id.isdigit():
+                PENDING_APPROVALS.pop(int(guest_id), None)
+                bot.send_message(
+                    user_id=int(guest_id),
+                    text="Администратор попросил уточнить данные в договоре. Пожалуйста, свяжитесь с администратором или заполните договор заново командой /start.",
+                )
+        elif payload == "confirm:yes":
+            if session and session.get("step") == "confirm":
+                finalize_contract(bot, user_id, session)
+        elif payload == "confirm:restart":
+            start_apartment_menu(bot, user_id)
+        elif payload == "confirm:edit_menu":
+            if session:
+                show_edit_menu(bot, user_id)
+        elif payload == "edit:back":
+            if session:
+                show_confirmation(bot, user_id, session)
+        elif payload.startswith("edit:") and session:
+            field = payload.split(":", 1)[1]
+            session["edit_mode"] = True
+            if field == "apt":
+                start_apartment_menu(bot, user_id, edit_mode=True)
+            elif field == "full_name":
+                session["step"] = "full_name"
+                bot.send_message(user_id=user_id, text="Введите исправленные ФИО полностью:")
+            elif field == "passport":
+                session["step"] = "passport"
+                bot.send_message(user_id=user_id, text="Введите исправленные серию и номер паспорта (например: 8012 345678):")
+            elif field == "passport_photo":
+                session["step"] = "passport_photo"
+                bot.send_message(user_id=user_id, text="Пришлите новое фото разворота паспорта (страница с фотографией и данными):")
+            elif field == "checkin_date":
+                session["step"] = "checkin_date"
+                bot.send_message(user_id=user_id, text="Введите исправленную дату заезда (например: 16.12.2026):")
+            elif field == "checkout_date":
+                session["step"] = "checkout_date"
+                bot.send_message(user_id=user_id, text="Введите исправленную дату выезда (например: 18.12.2026):")
+            elif field == "booking_source":
+                session["step"] = "booking_source"
+                show_booking_source_buttons(bot, user_id, is_edit=True)
+            elif field == "price":
+                session["step"] = "price"
+                bot.send_message(user_id=user_id, text="Введите исправленную стоимость проживания в рублях:")
+        return
+
+    # 2. Сообщение от пользователя
+    msg = upd.get("message")
+    if not msg:
+        return
+    from_user = msg.get("from") or {}
+    if from_user.get("is_bot"):
+        return
+    user_id = from_user.get("id")
+    if not user_id:
+        return
+    first_name = from_user.get("first_name", "")
+    text = (msg.get("text") or msg.get("caption") or "").strip()
+    is_admin = ADMIN_USER_ID.isdigit() and str(user_id) == ADMIN_USER_ID
+
+    if text.lower() == "/myid":
+        bot.send_message(user_id=user_id, text=f"Ваш Telegram user_id: {user_id}")
+        return
+
+    # Подпись ПЭП контактом
+    session = USER_SESSIONS.get(user_id)
+    if session and session.get("step") == "awaiting_signature" and msg.get("contact"):
+        phone = (msg["contact"].get("phone_number") or "").strip()
+        if phone:
+            complete_signature(bot, user_id, session, phone)
+            return
+
+    # Загрузка видео/фото администратором (/setvideo 1..5)
+    if is_admin and user_id in ADMIN_VIDEO_UPLOAD:
+        if text.lower() in {"/done", "готово"}:
+            apt_id = ADMIN_VIDEO_UPLOAD.pop(user_id)
+            count = len(load_apartment_videos().get(apt_id, []))
+            bot.send_message(user_id=user_id, text=f"✅ Готово! Для «{APARTMENTS.get(apt_id, {}).get('title', apt_id)}» сохранено материалов: {count} шт.")
+            return
+        file_id = None
+        vtype = None
+        if msg.get("video"):
+            file_id = msg["video"].get("file_id")
+            vtype = "video"
+        elif msg.get("photo"):
+            file_id = msg["photo"][-1].get("file_id")
+            vtype = "photo"
+        elif msg.get("document"):
+            file_id = msg["document"].get("file_id")
+            vtype = "document"
+        if file_id and vtype:
+            apt_id = ADMIN_VIDEO_UPLOAD[user_id]
+            all_v = load_apartment_videos()
+            lst = all_v.setdefault(apt_id, [])
+            lst.append({"file_id": file_id, "type": vtype, "caption": text or f"Видеоинструкция {len(lst) + 1}"})
+            save_apartment_videos(all_v)
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    f"📹 Материал #{len(lst)} сохранён для «{APARTMENTS[apt_id]['title']}»!\n"
+                    "Пришлите следующее видео/фото или нажмите «Готово»."
+                ),
+                buttons=[[{"type": "callback", "text": "✅ Готово", "payload": "video:done"}]],
+            )
+            return
+
+    # Пересылка 24-часовой ссылки гостю
+    if is_admin and user_id in ADMIN_LINK_REPLY and text:
+        if text.lower() in {"/cancel", "отмена"}:
+            ADMIN_LINK_REPLY.pop(user_id, None)
+            bot.send_message(user_id=user_id, text="Отправка ссылки отменена.")
+            return
+        target = ADMIN_LINK_REPLY.pop(user_id)
+        apt_title = APARTMENTS.get(target["apt_id"], {}).get("title", target["apt_id"])
+        try:
+            bot.send_message(
+                user_id=target["guest_id"],
+                text=(
+                    f"🔑 Ваша свежая ссылка на домофон/шлагбаум ({apt_title}):\n\n"
+                    f"{text}\n\n"
+                    "Если ссылка перестанет работать через 24 часа — нажмите кнопку запроса ещё раз."
+                ),
+            )
+            bot.send_message(user_id=user_id, text=f"✅ Ссылка отправлена гостю {target['guest_name']} ({apt_title}).")
+        except Exception as exc:
+            bot.send_message(user_id=user_id, text=f"⚠️ Не удалось отправить ссылку гостю {target['guest_name']}: {exc}")
+        return
+
+    # Команды администратора
+    if is_admin and text.lower() == "/help":
+        bot.send_message(
+            user_id=user_id,
+            text=(
+                "Команды администратора:\n"
+                "• /locks — список замков TTLock и их lockId\n"
+                "• /setvideo 1..5 — добавить видео/фото инструкции для квартиры\n"
+                "• /videos — сколько материалов сохранено по каждой квартире\n"
+                "• /clearvideo 1..5 — очистить материалы квартиры\n"
+                "• /done — завершить загрузку\n"
+                "• /myid — показать ваш Telegram user_id"
+            ),
+        )
+        return
+
+    if is_admin and text.lower() == "/videos":
+        all_v = load_apartment_videos()
+        lines = ["Сохранённые видео/фото инструкции:"]
+        for aid, apt in APARTMENTS.items():
+            lines.append(f"• {aid}. {apt['title']}: {len(all_v.get(aid, []))} шт.")
+        bot.send_message(user_id=user_id, text="\n".join(lines))
+        return
+
+    if is_admin and text.lower().startswith("/setvideo"):
+        parts = text.split()
+        if len(parts) < 2 or parts[1] not in APARTMENTS:
+            bot.send_message(user_id=user_id, text="Укажите номер квартиры от 1 до 5, например: /setvideo 1")
+            return
+        apt_id = parts[1]
+        ADMIN_VIDEO_UPLOAD[user_id] = apt_id
+        bot.send_message(
+            user_id=user_id,
+            text=(
+                f"Режим загрузки для «{APARTMENTS[apt_id]['title']}».\n"
+                "Отправьте одно или несколько видео/фото (можно с подписью). Когда закончите — нажмите «Готово»."
+            ),
+            buttons=[[{"type": "callback", "text": "✅ Готово", "payload": "video:done"}]],
+        )
+        return
+
+    if is_admin and text.lower().startswith("/clearvideo"):
+        parts = text.split()
+        if len(parts) < 2 or parts[1] not in APARTMENTS:
+            bot.send_message(user_id=user_id, text="Укажите номер квартиры от 1 до 5, например: /clearvideo 1")
+            return
+        apt_id = parts[1]
+        all_v = load_apartment_videos()
+        all_v[apt_id] = []
+        save_apartment_videos(all_v)
+        bot.send_message(user_id=user_id, text=f"Материалы для «{APARTMENTS[apt_id]['title']}» очищены.")
+        return
+
+    if is_admin and text.lower() == "/locks":
+        if not ttlock_client.is_configured:
+            bot.send_message(user_id=user_id, text="TTLock не настроен. Добавьте TTLOCK_CLIENT_ID, TTLOCK_CLIENT_SECRET, TTLOCK_USERNAME, TTLOCK_PASSWORD.")
+            return
+        try:
+            locks = ttlock_client.list_locks()
+            if not locks:
+                bot.send_message(user_id=user_id, text="В аккаунте TTLock не найдено ни одного замка.")
+                return
+            lines = ["Список ваших замков TTLock (lockId для TTLOCK_LOCK_IDS_1..5):"]
+            for lk in locks:
+                name = lk.get("lockAlias") or lk.get("lockName") or "Без названия"
+                lid = lk.get("lockId")
+                bat = lk.get("electricQuantity", "?")
+                gw = "шлюз ОК" if lk.get("hasGateway") == 1 else "НЕТ шлюза"
+                lines.append(f"• {name} — lockId: {lid} ({bat}%, {gw})")
+            bot.send_message(user_id=user_id, text="\n".join(lines))
+        except Exception as exc:
+            bot.send_message(user_id=user_id, text=f"Ошибка запроса замков TTLock: {exc}")
+        return
+
+    # Приём текстового отзыва (оценка 1-4)
+    if user_id in GUEST_FEEDBACK_PENDING and text and not text.startswith("/start"):
+        fb = GUEST_FEEDBACK_PENDING.pop(user_id)
+        apt_title = APARTMENTS.get(fb["apt_id"], {}).get("title", fb["apt_id"])
+        bot.send_message(
+            user_id=user_id,
+            text="Спасибо, что написали! Ваше сообщение уже передано руководителю Владимиру. Обязательно учтём это, чтобы становиться лучше. Хорошего вам дня! 🙏",
+        )
+        if ADMIN_USER_ID.isdigit():
+            bot.send_message(
+                user_id=int(ADMIN_USER_ID),
+                text=(
+                    f"⚠️ Отзыв гостя ({fb['score']}/5) — что улучшить:\n"
+                    f"• Квартира: {apt_title}\n"
+                    f"• Гость: {fb['full_name']}\n"
+                    f"• Телефон: {fb['phone']}\n"
+                    f"• Сервис: {fb['booking_source']}\n"
+                    f"• Даты: {fb['dates']}\n\n"
+                    f"Комментарий:\n{text}"
+                ),
+            )
+        return
+
+    # /start и диплинки /start apt_1 .. apt_5
+    if text.lower().startswith("/start"):
+        parts = text.split(maxsplit=1)
+        payload = parts[1].strip() if len(parts) > 1 else ""
+        match = re.match(r"^(?:apt_)?([1-5])$", payload)
+        if match:
+            show_offer_and_consent(bot, user_id, match.group(1))
+        else:
+            start_apartment_menu(bot, user_id, first_name)
+        return
+
+    if text.lower() in {"старт", "начать", "договор", "отмена"}:
+        start_apartment_menu(bot, user_id, first_name)
+        return
+
+    if not session:
+        start_apartment_menu(bot, user_id, first_name)
+        return
+
+    step = session.get("step")
+    is_edit = bool(session.get("edit_mode"))
+
+    if step == "consent":
+        bot.send_message(user_id=user_id, text="Чтобы продолжить, нажмите кнопку «Принимаю оферту и согласие» выше.")
+    elif step == "full_name":
+        if len(text.split()) < 2 or len(text) < 5:
+            bot.send_message(user_id=user_id, text="Пожалуйста, укажите ФИО полностью (минимум фамилия и имя):")
+            return
+        session["full_name"] = text
+        if is_edit:
+            show_confirmation(bot, user_id, session)
+        else:
+            session["step"] = "passport"
+            bot.send_message(user_id=user_id, text="Шаг 2 из 7. Введите серию и номер паспорта (например: 8012 345678):")
+    elif step == "passport":
+        digits = re.sub(r"\D+", "", text)
+        if len(digits) != 10:
+            bot.send_message(user_id=user_id, text="Пожалуйста, введите серию и номер паспорта — ровно 10 цифр (например: 8012 345678):")
+            return
+        session["passport"] = f"{digits[:4]} {digits[4:]}"
+        if is_edit:
+            show_confirmation(bot, user_id, session)
+        else:
+            session["step"] = "passport_photo"
+            bot.send_message(user_id=user_id, text="Шаг 3 из 7. Пришлите, пожалуйста, фото разворота паспорта (страницы с фотографией и основными данными):")
+    elif step == "passport_photo":
+        if msg.get("photo"):
+            session["passport_photo_id"] = msg["photo"][-1].get("file_id")
+            session["passport_photo_type"] = "photo"
+        elif msg.get("document"):
+            session["passport_photo_id"] = msg["document"].get("file_id")
+            session["passport_photo_type"] = "document"
+        else:
+            bot.send_message(user_id=user_id, text="Пожалуйста, прикрепите именно фотографию (или скан-файл) разворота паспорта.")
+            return
+        if is_edit:
+            show_confirmation(bot, user_id, session)
+        else:
+            session["step"] = "checkin_date"
+            bot.send_message(user_id=user_id, text="Шаг 4 из 7. Укажите дату заезда (например: 20.12.2026):")
+    elif step == "checkin_date":
+        dt = parse_date(text)
+        if not dt:
+            bot.send_message(user_id=user_id, text="Неверный формат даты. Введите дату заезда в формате ДД.ММ.ГГГГ (например: 20.12.2026):")
+            return
+        today_ufa = datetime.now(UFA_TZ).date()
+        if dt.date() < today_ufa:
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    f"Ошибка: дата заезда ({dt.strftime('%d.%m.%Y')}) не может быть в прошлом "
+                    f"(сегодня {today_ufa.strftime('%d.%m.%Y')}). Укажите дату заезда сегодня или позже:"
+                ),
+            )
+            return
+        session["checkin_date"] = dt.strftime("%d.%m.%Y")
+        if is_edit:
+            out_dt = parse_date(session.get("checkout_date", ""))
+            if out_dt and out_dt <= dt:
+                session["step"] = "checkout_date"
+                bot.send_message(user_id=user_id, text=f"Дата выезда ({out_dt.strftime('%d.%m.%Y')}) раньше или совпадает с новой датой заезда. Введите новую дату выезда:")
+            else:
+                show_confirmation(bot, user_id, session)
+        else:
+            session["step"] = "checkout_date"
+            bot.send_message(user_id=user_id, text="Шаг 5 из 7. Укажите дату выезда (например: 22.12.2026):")
+    elif step == "checkout_date":
+        dt = parse_date(text)
+        if not dt:
+            bot.send_message(user_id=user_id, text="Неверный формат даты. Введите дату выезда в формате ДД.ММ.ГГГГ (например: 22.12.2026):")
+            return
+        in_dt = parse_date(session.get("checkin_date", ""))
+        if in_dt and dt <= in_dt:
+            bot.send_message(
+                user_id=user_id,
+                text=f"Ошибка: дата выезда ({dt.strftime('%d.%m.%Y')}) не может быть раньше или равна дате заезда ({in_dt.strftime('%d.%m.%Y')}). Укажите правильную дату выезда:",
+            )
+            return
+        session["checkout_date"] = dt.strftime("%d.%m.%Y")
+        if is_edit:
+            show_confirmation(bot, user_id, session)
+        else:
+            session["step"] = "booking_source"
+            show_booking_source_buttons(bot, user_id)
+    elif step == "booking_source":
+        session["booking_source"] = text
+        if is_edit:
+            show_confirmation(bot, user_id, session)
+        else:
+            session["step"] = "price"
+            bot.send_message(user_id=user_id, text="Шаг 7 из 7. Укажите общую стоимость проживания в рублях (например: 12000):")
+    elif step == "price":
+        price_str = normalize_price(text)
+        if not price_str:
+            bot.send_message(user_id=user_id, text="Пожалуйста, введите стоимость числом (например: 12000):")
+            return
+        session["price"] = price_str
+        show_confirmation(bot, user_id, session)
+    elif step == "confirm":
+        bot.send_message(user_id=user_id, text="Нажмите кнопку «Сформировать договор PDF», «Изменить поле» или «Заполнить заново» выше.")
+    elif step == "awaiting_signature":
+        bot.send_message(user_id=user_id, text="Чтобы подписать договор, нажмите кнопку «📱 Подписать (подтвердить номер)» внизу экрана.")
+
+
+def checkout_reminder_loop(bot: TelegramBotClient) -> None:
+    try:
+        rem_h, rem_m = map(int, CHECKOUT_REMINDER_TIME.split(":"))
+    except Exception:
+        rem_h, rem_m = 10, 30
+
+    while True:
+        time.sleep(60)
+        try:
+            now_ufa = datetime.now(UFA_TZ)
+            today_str = now_ufa.strftime("%d.%m.%Y")
+            now_minutes = now_ufa.hour * 60 + now_ufa.minute
+            rem_minutes = rem_h * 60 + rem_m
+            late_minutes = 12 * 60 + 5
+            now_ts = time.time()
+
+            bookings = load_bookings()
+            changed = False
+            for guest_id_str, rec in list(bookings.items()):
+                if not guest_id_str.isdigit():
+                    continue
+                guest_id = int(guest_id_str)
+                apt_id = rec.get("apt_id", "")
+                apt_title = APARTMENTS.get(apt_id, {}).get("title", "квартиры")
+                greeting = extract_greeting_name(rec.get("full_name", ""))
+
+                if rec.get("checked_out"):
+                    due_ts = rec.get("review_due_ts")
+                    if due_ts and not rec.get("review_sent") and now_ts >= float(due_ts):
+                        try:
+                            bot.send_message(
+                                user_id=guest_id,
+                                text=(
+                                    f"{greeting}, спасибо, что выбрали iГости! 🙏\n"
+                                    f"Будем очень благодарны, если оцените ваше проживание в «{apt_title}» от 1 до 5:"
+                                ),
+                                buttons=[[
+                                    {"type": "callback", "text": "1", "payload": f"review:rate:{apt_id}:1"},
+                                    {"type": "callback", "text": "2", "payload": f"review:rate:{apt_id}:2"},
+                                    {"type": "callback", "text": "3", "payload": f"review:rate:{apt_id}:3"},
+                                    {"type": "callback", "text": "4", "payload": f"review:rate:{apt_id}:4"},
+                                    {"type": "callback", "text": "5 ⭐", "payload": f"review:rate:{apt_id}:5"},
+                                ]],
+                            )
+                            rec["review_sent"] = True
+                            changed = True
+                        except Exception as exc:
+                            logger.warning("Не удалось отправить запрос оценки гостю %s: %s", guest_id, exc)
+                    continue
+
+                if rec.get("checkout_date") != today_str:
+                    continue
+                magnets_note = " и не забудьте оставить магниты в квартире" if apt_id == "3" else ""
+                if not rec.get("reminded_morning") and rem_minutes <= now_minutes < late_minutes:
+                    try:
+                        bot.send_message(
+                            user_id=guest_id,
+                            text=(
+                                f"Доброе утро, {greeting}! Напоминаем, что выезд из «{apt_title}» сегодня до 12:00.\n"
+                                f"Пожалуйста, проверьте личные вещи, вынесите мусор{magnets_note} и закройте дверь.\n\n"
+                                "🔐 Как только освободите квартиру — нажмите кнопку «✅ Я выехал» ниже: "
+                                "это сразу запустит проверку номера и ускорит возврат вашего залога!"
+                            ),
+                            buttons=[
+                                [{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}],
+                                [{"type": "callback", "text": "⏰ Задерживаюсь / продлить", "payload": f"guest:late_checkout:{apt_id}"}],
+                            ],
+                        )
+                        rec["reminded_morning"] = True
+                        changed = True
+                    except Exception as exc:
+                        logger.warning("Не удалось отправить утреннее напоминание %s: %s", guest_id, exc)
+                elif not rec.get("reminded_late") and now_minutes >= late_minutes:
+                    try:
+                        bot.send_message(
+                            user_id=guest_id,
+                            text=(
+                                f"{greeting}, подскажите, пожалуйста, вы уже выехали из «{apt_title}»?\n"
+                                "Нажмите кнопку «✅ Я выехал» — мы сразу запустим проверку и возврат залога!"
+                            ),
+                            buttons=[
+                                [{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}],
+                                [{"type": "callback", "text": "⏰ Задерживаюсь / продлить", "payload": f"guest:late_checkout:{apt_id}"}],
+                            ],
+                        )
+                        if ADMIN_USER_ID.isdigit():
+                            bot.send_message(
+                                user_id=int(ADMIN_USER_ID),
+                                text=(
+                                    f"⚠️ Гость ещё не нажал «Я выехал» (после 12:05):\n"
+                                    f"• Квартира: {apt_title}\n"
+                                    f"• Гость: {rec.get('full_name', '')}\n"
+                                    f"• Телефон: {rec.get('phone', '—')}"
+                                ),
+                            )
+                        rec["reminded_late"] = True
+                        changed = True
+                    except Exception as exc:
+                        logger.warning("Не удалось отправить контроль выезда %s: %s", guest_id, exc)
+
+            if changed:
+                save_bookings(bookings)
+        except Exception as exc:
+            logger.warning("Ошибка в checkout_reminder_loop: %s", exc)
+
+
+def main() -> None:
+    if not BOT_TOKEN or BOT_TOKEN.startswith("ВСТАВЬТЕ_"):
+        raise SystemExit("Укажите токен Telegram-бота в переменной BOT_TOKEN или TG_BOT_TOKEN.")
+
+    bot = TelegramBotClient(BOT_TOKEN)
+    offset: Optional[int] = None
+    threading.Thread(target=checkout_reminder_loop, args=(bot,), daemon=True).start()
+    logger.info("Telegram-бот «Гид гостя» запущен (Long Polling + напоминания + отзывы)...")
+
+    while True:
+        try:
+            updates = bot.get_updates(offset=offset, timeout=30)
+            for upd in updates:
+                offset = upd["update_id"] + 1
+                try:
+                    handle_update(bot, upd)
+                except Exception as exc:
+                    logger.exception("Ошибка обработки события Telegram: %s", exc)
+        except requests.RequestException as exc:
+            logger.warning("Сетевая ошибка Telegram API: %s. Пауза 5 с...", exc)
+            time.sleep(5)
+        except KeyboardInterrupt:
+            logger.info("Остановка бота.")
+            break
+
+
+if __name__ == "__main__":
+    main()

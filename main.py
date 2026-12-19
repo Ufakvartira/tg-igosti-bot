@@ -169,6 +169,8 @@ APPROVED_GUESTS: Dict[int, Dict[str, Any]] = {}
 # Состояние загрузки видео администратором: {admin_user_id: apt_id}
 ADMIN_VIDEO_UPLOAD: Dict[int, str] = {}
 ADMIN_LINK_REPLY: Dict[int, Dict[str, Any]] = {}
+ADMIN_PAY_REPLY: Dict[int, Dict[str, Any]] = {}
+GUEST_AWAITING_PAYMENT: Dict[int, Dict[str, Any]] = {}
 GUEST_FEEDBACK_PENDING: Dict[int, Dict[str, Any]] = {}
 YANDEX_REVIEWS_URL = "https://yandex.ru/maps/org/igosti/225686890487/reviews/"
 # Кэш загруженного токена коллажа
@@ -1113,10 +1115,11 @@ def complete_signature(bot: TelegramBotClient, user_id: int, session: Dict[str, 
             f"• Подписан ПЭП: {session['signed_at']}"
         )
         admin_buttons = [
+            [{"type": "callback", "text": "💳 Запросить оплату", "payload": f"admin:req_pay:{user_id}"}],
             [
-                {"type": "callback", "text": "Одобрить договор", "payload": f"admin:approve:{user_id}"},
-                {"type": "callback", "text": "Отклонить", "payload": f"admin:reject:{user_id}"},
-            ]
+                {"type": "callback", "text": "✅ Одобрить договор", "payload": f"admin:approve:{user_id}"},
+                {"type": "callback", "text": "❌ Отклонить", "payload": f"admin:reject:{user_id}"},
+            ],
         ]
         try:
             bot.send_document(user_id=admin_id, document=signed_pdf_path, caption=admin_text, buttons=admin_buttons)
@@ -1189,6 +1192,7 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
             guest_id_str = payload.split(":", 2)[2]
             if guest_id_str.isdigit():
                 guest_id = int(guest_id_str)
+                GUEST_AWAITING_PAYMENT.pop(guest_id, None)
                 info = PENDING_APPROVALS.pop(guest_id, None)
                 if info:
                     APPROVED_GUESTS[guest_id] = info
@@ -1455,11 +1459,75 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
         elif payload == "admin:cancel_link":
             ADMIN_LINK_REPLY.pop(user_id, None)
             bot.send_message(user_id=user_id, text="Отправка ссылки отменена.")
+        elif payload.startswith("admin:req_pay:"):
+            if not is_admin:
+                return
+            guest_id_str = payload.split(":", 2)[2]
+            if not guest_id_str.isdigit():
+                return
+            target_guest_id = int(guest_id_str)
+            info = PENDING_APPROVALS.get(target_guest_id) or {}
+            apt_id = info.get("apt_id", "")
+            apt_title = APARTMENTS.get(apt_id, {}).get("title", apt_id or "квартиры")
+            guest_name = info.get("full_name", f"user_id={target_guest_id}")
+            ADMIN_PAY_REPLY[user_id] = {
+                "guest_id": target_guest_id,
+                "apt_id": apt_id,
+                "guest_name": guest_name,
+                "phone": info.get("phone", "—"),
+            }
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    f"Введите сумму остатка за аренду для гостя:\n"
+                    f"• {guest_name}\n"
+                    f"• Квартира: {apt_title}\n\n"
+                    "Например: 5400\n"
+                    "Если нужно сразу прикрепить ссылку на возвратный залог из RealtyCalendar — "
+                    "напишите её на второй строке или через пробел (например: 5400 https://...)."
+                ),
+                buttons=[[{"type": "callback", "text": "❌ Отмена", "payload": "admin:cancel_pay"}]],
+            )
+        elif payload == "admin:cancel_pay":
+            if not is_admin:
+                return
+            ADMIN_PAY_REPLY.pop(user_id, None)
+            bot.send_message(user_id=user_id, text="Запрос оплаты отменён.")
+        elif payload.startswith("guest:paid:"):
+            pay_info = GUEST_AWAITING_PAYMENT.get(user_id) or PENDING_APPROVALS.get(user_id) or {}
+            apt_id = payload.split(":", 2)[2] or pay_info.get("apt_id", "")
+            apt_title = APARTMENTS.get(apt_id, {}).get("title", apt_id or "—")
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    "Спасибо! Мы уведомили администратора об оплате.\n"
+                    "Если удобно, можете прислать сюда скриншот чека — это ускорит проверку. "
+                    "Как только платёж подтвердится, бот сразу пришлёт код от двери и инструкцию!"
+                ),
+            )
+            if ADMIN_USER_ID.isdigit():
+                bot.send_message(
+                    user_id=int(ADMIN_USER_ID),
+                    text=(
+                        f"💳 Гость нажал «Я оплатил»!\n"
+                        f"• Квартира: {apt_title}\n"
+                        f"• Гость: {pay_info.get('full_name', f'user_id={user_id}')}\n"
+                        f"• Телефон: {pay_info.get('phone', '—')}\n"
+                        f"• Запрошенная сумма: {pay_info.get('amount', '—')}"
+                    ),
+                    buttons=[
+                        [
+                            {"type": "callback", "text": "✅ Одобрить договор", "payload": f"admin:approve:{user_id}"},
+                            {"type": "callback", "text": "❌ Отклонить", "payload": f"admin:reject:{user_id}"},
+                        ]
+                    ],
+                )
         elif payload.startswith("admin:reject:"):
             if not is_admin:
                 return
             guest_id = payload.split(":", 2)[2]
             if guest_id.isdigit():
+                GUEST_AWAITING_PAYMENT.pop(int(guest_id), None)
                 PENDING_APPROVALS.pop(int(guest_id), None)
                 bot.send_message(
                     user_id=int(guest_id),
@@ -1562,6 +1630,98 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 ),
                 buttons=[[{"type": "callback", "text": "✅ Готово", "payload": "video:done"}]],
             )
+            return
+
+    # Отправка запроса оплаты остатка (СБП Т-Банк) + выборочная ссылка на залог
+    if is_admin and user_id in ADMIN_PAY_REPLY and text:
+        if text.strip().lower() in {"/cancel", "отмена"}:
+            ADMIN_PAY_REPLY.pop(user_id, None)
+            bot.send_message(user_id=user_id, text="Запрос оплаты отменён.")
+            return
+        target = ADMIN_PAY_REPLY.pop(user_id)
+        url_match = re.search(r"https?://\S+", text)
+        deposit_url = url_match.group(0) if url_match else ""
+        amount_raw = text.replace(deposit_url, "").strip() if deposit_url else text.strip()
+        amount_digits = re.sub(r"\D+", "", amount_raw)
+        amount_display = f"{int(amount_digits):,} руб.".replace(",", " ") if amount_digits else amount_raw
+        apt_title = APARTMENTS.get(target["apt_id"], {}).get("title", target["apt_id"])
+        GUEST_AWAITING_PAYMENT[target["guest_id"]] = {
+            "apt_id": target["apt_id"],
+            "full_name": target["guest_name"],
+            "phone": target["phone"],
+            "amount": amount_display,
+            "deposit_url": deposit_url,
+        }
+        pay_lines = [
+            "Для завершения заселения и получения кода от двери, пожалуйста, оплатите остаток за аренду:",
+            f"• Сумма к оплате: {amount_display}",
+            f"• Перевод по СБП: {LANDLORD['phone']}",
+            "• Банк: Т-Банк (получатель: Владимир Сергеевич К.)",
+        ]
+        if deposit_url:
+            pay_lines.append(
+                f"\n🔐 Возвратный залог (оплачивается по ссылке, вернём после проверки квартиры при выезде):\n{deposit_url}"
+            )
+        pay_lines.append(
+            "\nПосле перевода нажмите кнопку «✅ Я оплатил» ниже (или пришлите скриншот чека прямо сюда)."
+        )
+        try:
+            bot.send_message(
+                user_id=target["guest_id"],
+                text="\n".join(pay_lines),
+                buttons=[[{"type": "callback", "text": "✅ Я оплатил", "payload": f"guest:paid:{target['apt_id']}"}]],
+            )
+            extra = " + ссылка на залог" if deposit_url else ""
+            bot.send_message(
+                user_id=user_id,
+                text=f"✅ Запрос на оплату ({amount_display}{extra}) отправлен гостю {target['guest_name']} ({apt_title}).",
+            )
+        except Exception as exc:
+            bot.send_message(user_id=user_id, text=f"⚠️ Не удалось отправить запрос на оплату: {exc}")
+        return
+
+    # Пересылка скриншота/PDF чека об оплате от гостя администратору
+    if user_id in GUEST_AWAITING_PAYMENT:
+        receipt_photo_id = msg["photo"][-1].get("file_id") if msg.get("photo") else None
+        receipt_doc_id = msg["document"].get("file_id") if msg.get("document") else None
+        if receipt_photo_id or receipt_doc_id:
+            pinfo = GUEST_AWAITING_PAYMENT[user_id]
+            apt_title = APARTMENTS.get(pinfo["apt_id"], {}).get("title", pinfo["apt_id"])
+            bot.send_message(
+                user_id=user_id,
+                text="Чек получен и передан администратору! Как только платёж подтвердится, бот сразу пришлёт код от двери и инструкцию.",
+            )
+            if ADMIN_USER_ID.isdigit():
+                caption = (
+                    f"🧾 Чек об оплате!\n"
+                    f"• Квартира: {apt_title}\n"
+                    f"• Гость: {pinfo.get('full_name', f'user_id={user_id}')}\n"
+                    f"• Телефон: {pinfo.get('phone', '—')}\n"
+                    f"• Сумма: {pinfo.get('amount', '—')}"
+                )
+                approve_buttons = [
+                    [
+                        {"type": "callback", "text": "✅ Одобрить договор", "payload": f"admin:approve:{user_id}"},
+                        {"type": "callback", "text": "❌ Отклонить", "payload": f"admin:reject:{user_id}"},
+                    ]
+                ]
+                try:
+                    if receipt_photo_id:
+                        bot.send_photo(
+                            user_id=int(ADMIN_USER_ID),
+                            photo=receipt_photo_id,
+                            caption=caption,
+                            buttons=approve_buttons,
+                        )
+                    else:
+                        bot.send_document(
+                            user_id=int(ADMIN_USER_ID),
+                            document=receipt_doc_id,
+                            caption=caption,
+                            buttons=approve_buttons,
+                        )
+                except Exception as exc:
+                    logger.warning("Не удалось переслать чек админу: %s", exc)
             return
 
     # Пересылка 24-часовой ссылки гостю

@@ -49,6 +49,39 @@ from reportlab.lib import colors
 # Для локального запуска на ПК задайте переменную окружения MAX_BOT_TOKEN или впишите токен вместо "".
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TG_BOT_TOKEN") or ""
 ADMIN_USER_ID = os.getenv("TG_ADMIN_USER_ID") or os.getenv("ADMIN_USER_ID") or ""
+# Дублирование ключевых уведомлений из Telegram в MAX (на случай перебоев Telegram)
+MAX_NOTIFY_TOKEN = os.getenv("MAX_BOT_TOKEN", "").strip()
+MAX_ADMIN_USER_ID = os.getenv("MAX_ADMIN_USER_ID", "102548514").strip()
+MAX_API_BASE = os.getenv("MAX_API_BASE", "https://platform-api2.max.ru").rstrip("/")
+
+
+def notify_admin_max(text: str) -> None:
+    """Дублирует уведомление администратору в MAX в фоне (не блокирует Telegram)."""
+    if not MAX_NOTIFY_TOKEN:
+        logger.info("MAX notify пропущен: MAX_BOT_TOKEN не задан.")
+        return
+    if not MAX_ADMIN_USER_ID.isdigit():
+        logger.warning("MAX notify пропущен: некорректный MAX_ADMIN_USER_ID=%r", MAX_ADMIN_USER_ID)
+        return
+
+    def _send() -> None:
+        try:
+            resp = requests.post(
+                f"{MAX_API_BASE}/messages",
+                params={"user_id": int(MAX_ADMIN_USER_ID)},
+                headers={"Authorization": MAX_NOTIFY_TOKEN},
+                json={"text": f"[Telegram → MAX]\n{text}"},
+                timeout=15,
+                verify=False,
+            )
+            if 200 <= resp.status_code < 300:
+                logger.info("MAX notify отправлено (HTTP %s, user_id=%s)", resp.status_code, MAX_ADMIN_USER_ID)
+            else:
+                logger.warning("MAX notify ошибка HTTP %s: %s", resp.status_code, resp.text[:300])
+        except Exception as exc:
+            logger.warning("Не удалось продублировать уведомление в MAX: %s", exc)
+
+    threading.Thread(target=_send, daemon=True).start()
 
 API_BASE = "https://platform-api2.max.ru"
 # Для platform-api2.max.ru требуется корневой сертификат Минцифры (Russian Trusted Root CA).
@@ -1129,6 +1162,7 @@ def complete_signature(bot: TelegramBotClient, user_id: int, session: Dict[str, 
             bot.send_document(user_id=admin_id, document=signed_pdf_path, caption=admin_text, buttons=admin_buttons)
         except Exception as exc:
             logger.warning("Не удалось отправить подписанный договор админу: %s", exc)
+        notify_admin_max(admin_text + "\n\nОткройте Telegram (@igosti_ufa_bot), чтобы запросить оплату или одобрить договор.")
 
     PENDING_APPROVALS[user_id] = {
         "apt_id": session["apt_id"],
@@ -1320,11 +1354,13 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                     bot.send_message(user_id=int(CLEANER_USER_ID), text=notify_text)
                 except Exception as exc:
                     logger.warning("Не удалось уведомить горничную %s: %s", CLEANER_USER_ID, exc)
+            admin_checkout_text = notify_text + f"\n• Телефон: {rec.get('phone', '—')}"
             if ADMIN_USER_ID.isdigit():
                 try:
-                    bot.send_message(user_id=int(ADMIN_USER_ID), text=notify_text + f"\n• Телефон: {rec.get('phone', '—')}")
+                    bot.send_message(user_id=int(ADMIN_USER_ID), text=admin_checkout_text)
                 except Exception as exc:
                     logger.warning("Не удалось уведомить админа о выезде: %s", exc)
+            notify_admin_max(admin_checkout_text)
         elif payload.startswith("review:rate:"):
             parts = payload.split(":")
             if len(parts) < 4 or not parts[3].isdigit():
@@ -1354,18 +1390,17 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                         "До новых встреч! 🤝"
                     ),
                 )
+                review5_text = (
+                    f"🌟 Гость поставил оценку 5/5!\n"
+                    f"• Квартира: {apt_title}\n"
+                    f"• Гость: {rec.get('full_name', f'user_id={user_id}')}\n"
+                    f"• Телефон: {rec.get('phone', '—')}\n"
+                    f"• Сервис: {src_name or '—'}\n"
+                    "Отправлена просьба оставить отзыв (сервис / Яндекс Карты) и контакты для прямой брони."
+                )
                 if ADMIN_USER_ID.isdigit():
-                    bot.send_message(
-                        user_id=int(ADMIN_USER_ID),
-                        text=(
-                            f"🌟 Гость поставил оценку 5/5!\n"
-                            f"• Квартира: {apt_title}\n"
-                            f"• Гость: {rec.get('full_name', f'user_id={user_id}')}\n"
-                            f"• Телефон: {rec.get('phone', '—')}\n"
-                            f"• Сервис: {src_name or '—'}\n"
-                            "Отправлена просьба оставить отзыв (сервис / Яндекс Карты) и контакты для прямой брони."
-                        ),
-                    )
+                    bot.send_message(user_id=int(ADMIN_USER_ID), text=review5_text)
+                notify_admin_max(review5_text)
             else:
                 GUEST_FEEDBACK_PENDING[user_id] = {
                     "apt_id": apt_id,
@@ -1408,17 +1443,16 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 user_id=user_id,
                 text="Передали ваш запрос администратору! Владимир скоро свяжется с вами по времени выезда или продлению.",
             )
+            late_text = (
+                f"⏰ Запрос на поздний выезд / продление!\n"
+                f"• Квартира: {apt_info.get('title', apt_id)} ({apt_info.get('address', '')})\n"
+                f"• Гость: {rec.get('full_name', f'user_id={user_id}')}\n"
+                f"• Телефон: {rec.get('phone', '—')}\n"
+                f"• Дата выезда: {rec.get('checkout_date', '—')}"
+            )
             if ADMIN_USER_ID.isdigit():
-                bot.send_message(
-                    user_id=int(ADMIN_USER_ID),
-                    text=(
-                        f"⏰ Запрос на поздний выезд / продление!\n"
-                        f"• Квартира: {apt_info.get('title', apt_id)} ({apt_info.get('address', '')})\n"
-                        f"• Гость: {rec.get('full_name', f'user_id={user_id}')}\n"
-                        f"• Телефон: {rec.get('phone', '—')}\n"
-                        f"• Дата выезда: {rec.get('checkout_date', '—')}"
-                    ),
-                )
+                bot.send_message(user_id=int(ADMIN_USER_ID), text=late_text)
+            notify_admin_max(late_text)
         elif payload.startswith("req_intercom:"):
             apt_id = payload.split(":", 1)[1]
             apt_info = APARTMENTS.get(apt_id, {})
@@ -1427,18 +1461,20 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 user_id=user_id,
                 text="Запрос отправлен! Администратор в ближайшее время пришлёт вам свежую ссылку на домофон/шлагбаум.",
             )
+            link_req_text = (
+                f"🔑 Запрос на 24-часовую ссылку домофона/шлагбаума!\n"
+                f"• Квартира: {apt_info.get('title', apt_id)} ({apt_info.get('address', '')})\n"
+                f"• Гость: {guest_info.get('full_name', f'user_id={user_id}')}\n"
+                f"• Телефон: {guest_info.get('phone', '—')}\n"
+                f"• Даты: {guest_info.get('checkin_date', '—')} — {guest_info.get('checkout_date', '—')}"
+            )
             if ADMIN_USER_ID.isdigit():
                 bot.send_message(
                     user_id=int(ADMIN_USER_ID),
-                    text=(
-                        f"🔑 Запрос на 24-часовую ссылку домофона/шлагбаума!\n"
-                        f"• Квартира: {apt_info.get('title', apt_id)} ({apt_info.get('address', '')})\n"
-                        f"• Гость: {guest_info.get('full_name', f'user_id={user_id}')}\n"
-                        f"• Телефон: {guest_info.get('phone', '—')}\n"
-                        f"• Даты: {guest_info.get('checkin_date', '—')} — {guest_info.get('checkout_date', '—')}"
-                    ),
+                    text=link_req_text,
                     buttons=[[{"type": "callback", "text": "📤 Отправить ссылку гостю", "payload": f"admin:send_link:{user_id}:{apt_id}"}]],
                 )
+            notify_admin_max(link_req_text + "\n\nОткройте Telegram для отправки ссылки.")
         elif payload.startswith("admin:send_link:"):
             if not is_admin:
                 return
@@ -1561,16 +1597,17 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                     "Как только платёж подтвердится, бот сразу пришлёт код от двери и инструкцию!"
                 ),
             )
+            paid_text = (
+                f"💳 Гость нажал «Я оплатил»!\n"
+                f"• Квартира: {apt_title}\n"
+                f"• Гость: {pay_info.get('full_name', f'user_id={user_id}')}\n"
+                f"• Телефон: {pay_info.get('phone', '—')}\n"
+                f"• Запрошенная сумма: {pay_info.get('amount', '—')}"
+            )
             if ADMIN_USER_ID.isdigit():
                 bot.send_message(
                     user_id=int(ADMIN_USER_ID),
-                    text=(
-                        f"💳 Гость нажал «Я оплатил»!\n"
-                        f"• Квартира: {apt_title}\n"
-                        f"• Гость: {pay_info.get('full_name', f'user_id={user_id}')}\n"
-                        f"• Телефон: {pay_info.get('phone', '—')}\n"
-                        f"• Запрошенная сумма: {pay_info.get('amount', '—')}"
-                    ),
+                    text=paid_text,
                     buttons=[
                         [
                             {"type": "callback", "text": "✅ Одобрить договор", "payload": f"admin:approve:{user_id}"},
@@ -1578,6 +1615,7 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                         ]
                     ],
                 )
+            notify_admin_max(paid_text + "\n\nОткройте Telegram, чтобы одобрить договор.")
         elif payload.startswith("admin:reject:"):
             if not is_admin:
                 return
@@ -1778,6 +1816,7 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                         )
                 except Exception as exc:
                     logger.warning("Не удалось переслать чек админу: %s", exc)
+            notify_admin_max(caption + "\n\nФото/PDF чека в Telegram (@igosti_ufa_bot).")
             return
 
     # Ответ администратора на вопрос гостя
@@ -1848,6 +1887,7 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                         bot.send_message(user_id=int(ADMIN_USER_ID), text=header, buttons=reply_btns)
                 except Exception as exc:
                     logger.warning("Не удалось переслать вопрос гостя админу: %s", exc)
+            notify_admin_max(header + "\n\nОткройте Telegram, чтобы ответить гостю.")
             return
 
     # Пересылка 24-часовой ссылки гостю
@@ -1954,19 +1994,18 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
             user_id=user_id,
             text="Спасибо, что написали! Ваше сообщение уже передано руководителю Владимиру. Обязательно учтём это, чтобы становиться лучше. Хорошего вам дня! 🙏",
         )
+        fb_text = (
+            f"⚠️ Отзыв гостя ({fb['score']}/5) — что улучшить:\n"
+            f"• Квартира: {apt_title}\n"
+            f"• Гость: {fb['full_name']}\n"
+            f"• Телефон: {fb['phone']}\n"
+            f"• Сервис: {fb['booking_source']}\n"
+            f"• Даты: {fb['dates']}\n\n"
+            f"Комментарий:\n{text}"
+        )
         if ADMIN_USER_ID.isdigit():
-            bot.send_message(
-                user_id=int(ADMIN_USER_ID),
-                text=(
-                    f"⚠️ Отзыв гостя ({fb['score']}/5) — что улучшить:\n"
-                    f"• Квартира: {apt_title}\n"
-                    f"• Гость: {fb['full_name']}\n"
-                    f"• Телефон: {fb['phone']}\n"
-                    f"• Сервис: {fb['booking_source']}\n"
-                    f"• Даты: {fb['dates']}\n\n"
-                    f"Комментарий:\n{text}"
-                ),
-            )
+            bot.send_message(user_id=int(ADMIN_USER_ID), text=fb_text)
+        notify_admin_max(fb_text)
         return
 
     # /start и диплинки /start apt_1 .. apt_5
@@ -2178,16 +2217,15 @@ def checkout_reminder_loop(bot: TelegramBotClient) -> None:
                                 [{"type": "callback", "text": "⏰ Задерживаюсь / продлить", "payload": f"guest:late_checkout:{apt_id}"}],
                             ],
                         )
+                        overdue_text = (
+                            f"⚠️ Гость ещё не нажал «Я выехал» (после 12:05):\n"
+                            f"• Квартира: {apt_title}\n"
+                            f"• Гость: {rec.get('full_name', '')}\n"
+                            f"• Телефон: {rec.get('phone', '—')}"
+                        )
                         if ADMIN_USER_ID.isdigit():
-                            bot.send_message(
-                                user_id=int(ADMIN_USER_ID),
-                                text=(
-                                    f"⚠️ Гость ещё не нажал «Я выехал» (после 12:05):\n"
-                                    f"• Квартира: {apt_title}\n"
-                                    f"• Гость: {rec.get('full_name', '')}\n"
-                                    f"• Телефон: {rec.get('phone', '—')}"
-                                ),
-                            )
+                            bot.send_message(user_id=int(ADMIN_USER_ID), text=overdue_text)
+                        notify_admin_max(overdue_text)
                         rec["reminded_late"] = True
                         changed = True
                     except Exception as exc:
@@ -2207,6 +2245,12 @@ def main() -> None:
     offset: Optional[int] = None
     threading.Thread(target=checkout_reminder_loop, args=(bot,), daemon=True).start()
     logger.info("Telegram-бот «Гид гостя» запущен (Long Polling + напоминания + отзывы)...")
+    logger.info(
+        "MAX дублирование: %s (admin_id=%s, api=%s)",
+        f"включено (токен {len(MAX_NOTIFY_TOKEN)} симв.)" if MAX_NOTIFY_TOKEN else "выключено (нет MAX_BOT_TOKEN)",
+        MAX_ADMIN_USER_ID or "—",
+        MAX_API_BASE,
+    )
 
     while True:
         try:

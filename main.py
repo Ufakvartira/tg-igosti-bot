@@ -171,6 +171,8 @@ ADMIN_VIDEO_UPLOAD: Dict[int, str] = {}
 ADMIN_LINK_REPLY: Dict[int, Dict[str, Any]] = {}
 ADMIN_PAY_REPLY: Dict[int, Dict[str, Any]] = {}
 GUEST_AWAITING_PAYMENT: Dict[int, Dict[str, Any]] = {}
+GUEST_SUPPORT_PENDING: Dict[int, str] = {}
+ADMIN_SUPPORT_REPLY: Dict[int, Dict[str, Any]] = {}
 GUEST_FEEDBACK_PENDING: Dict[int, Dict[str, Any]] = {}
 YANDEX_REVIEWS_URL = "https://yandex.ru/maps/org/igosti/225686890487/reviews/"
 # Кэш загруженного токена коллажа
@@ -943,6 +945,8 @@ def start_apartment_menu(bot: TelegramBotClient, user_id: int, first_name: str =
         [{"type": "callback", "text": btn_labels.get(apt_id, apt["title"]), "payload": f"apt:{apt_id}"}]
         for apt_id, apt in APARTMENTS.items()
     ]
+    if not edit_mode:
+        buttons.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": "guest:support"}])
     if not edit_mode and COLLAGE_PATH.exists():
         try:
             photo_arg: Any = _COLLAGE_FILE_ID_CACHE if _COLLAGE_FILE_ID_CACHE else COLLAGE_PATH
@@ -1254,6 +1258,7 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                     if apt_id != "3":
                         buttons.append([{"type": "callback", "text": "🔑 Запросить ссылку на домофон/шлагбаум", "payload": f"req_intercom:{apt_id}"}])
                     buttons.append([{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}])
+                    buttons.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:support:{apt_id}"}])
                     bot.send_message(user_id=guest_id, text="\n".join(msg_lines), buttons=buttons)
 
                     saved_videos = load_apartment_videos().get(apt_id, [])
@@ -1459,6 +1464,57 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
         elif payload == "admin:cancel_link":
             ADMIN_LINK_REPLY.pop(user_id, None)
             bot.send_message(user_id=user_id, text="Отправка ссылки отменена.")
+        elif payload == "guest:support" or payload.startswith("guest:support:"):
+            parts = payload.split(":", 2)
+            apt_id = parts[2] if len(parts) > 2 else ""
+            if not apt_id:
+                info = APPROVED_GUESTS.get(user_id) or PENDING_APPROVALS.get(user_id) or load_bookings().get(str(user_id)) or USER_SESSIONS.get(user_id) or {}
+                apt_id = info.get("apt_id", "")
+            GUEST_SUPPORT_PENDING[user_id] = apt_id
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    "Напишите ваш вопрос одним сообщением (можно приложить фото или файл) — "
+                    "администратор ответит прямо здесь!\n\n"
+                    f"📞 Если вопрос срочный — позвоните: {LANDLORD['phone']} (Владимир)."
+                ),
+                buttons=[[{"type": "callback", "text": "❌ Отмена", "payload": "guest:cancel_support"}]],
+            )
+        elif payload == "guest:cancel_support":
+            GUEST_SUPPORT_PENDING.pop(user_id, None)
+            bot.send_message(user_id=user_id, text="Вопрос отменён.")
+        elif payload.startswith("admin:reply_support:"):
+            if not is_admin:
+                return
+            parts = payload.split(":")
+            if len(parts) < 3 or not parts[2].isdigit():
+                return
+            target_guest_id = int(parts[2])
+            target_apt_id = parts[3] if len(parts) > 3 else ""
+            apt_title = APARTMENTS.get(target_apt_id, {}).get("title", "")
+            guest_info = APPROVED_GUESTS.get(target_guest_id) or PENDING_APPROVALS.get(target_guest_id) or load_bookings().get(str(target_guest_id)) or {}
+            guest_name = guest_info.get("full_name", f"user_id={target_guest_id}")
+            ADMIN_SUPPORT_REPLY[user_id] = {
+                "guest_id": target_guest_id,
+                "apt_id": target_apt_id,
+                "guest_name": guest_name,
+            }
+            apt_line = f"\n• Квартира: {apt_title}" if apt_title else ""
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    f"Напишите ответ для гостя:\n"
+                    f"• {guest_name}{apt_line}\n\n"
+                    "Следующее ваше сообщение (текст или фото) бот перешлёт гостю прямо в чат."
+                ),
+                buttons=[[{"type": "callback", "text": "❌ Отмена", "payload": "admin:cancel_support_reply"}]],
+            )
+        elif payload == "admin:cancel_support_reply":
+            if not is_admin:
+                return
+            ADMIN_SUPPORT_REPLY.pop(user_id, None)
+            bot.send_message(user_id=user_id, text="Ответ отменён.")
+
         elif payload.startswith("admin:req_pay:"):
             if not is_admin:
                 return
@@ -1722,6 +1778,76 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                         )
                 except Exception as exc:
                     logger.warning("Не удалось переслать чек админу: %s", exc)
+            return
+
+    # Ответ администратора на вопрос гостя
+    if is_admin and user_id in ADMIN_SUPPORT_REPLY:
+        if text.lower() in {"/cancel", "отмена"}:
+            ADMIN_SUPPORT_REPLY.pop(user_id, None)
+            bot.send_message(user_id=user_id, text="Ответ отменён.")
+            return
+        r_photo_id = msg["photo"][-1].get("file_id") if msg.get("photo") else None
+        r_doc_id = msg["document"].get("file_id") if msg.get("document") else None
+        if text or r_photo_id or r_doc_id:
+            target = ADMIN_SUPPORT_REPLY.pop(user_id)
+            apt_id = target.get("apt_id", "")
+            reply_btn = [[{"type": "callback", "text": "💬 Задать ещё вопрос", "payload": f"guest:support:{apt_id}" if apt_id else "guest:support"}]]
+            prefix = "💬 Ответ администратора:\n\n"
+            try:
+                if r_photo_id:
+                    bot.send_photo(user_id=target["guest_id"], photo=r_photo_id, caption=(prefix + text)[:1024], buttons=reply_btn)
+                elif r_doc_id:
+                    bot.send_document(user_id=target["guest_id"], document=r_doc_id, caption=(prefix + text)[:1024], buttons=reply_btn)
+                else:
+                    bot.send_message(user_id=target["guest_id"], text=prefix + text, buttons=reply_btn)
+                bot.send_message(user_id=user_id, text=f"✅ Ответ отправлен гостю {target['guest_name']}.")
+            except Exception as exc:
+                bot.send_message(user_id=user_id, text=f"⚠️ Не удалось отправить ответ: {exc}")
+            return
+
+    # Вопрос гостя администратору (текст, фото или файл)
+    if user_id in GUEST_SUPPORT_PENDING:
+        if text.lower() in {"/cancel", "отмена"}:
+            GUEST_SUPPORT_PENDING.pop(user_id, None)
+            bot.send_message(user_id=user_id, text="Вопрос отменён.")
+            return
+        q_photo_id = msg["photo"][-1].get("file_id") if msg.get("photo") else None
+        q_doc_id = msg["document"].get("file_id") if msg.get("document") else None
+        if text or q_photo_id or q_doc_id:
+            apt_id = GUEST_SUPPORT_PENDING.pop(user_id)
+            info = APPROVED_GUESTS.get(user_id) or PENDING_APPROVALS.get(user_id) or load_bookings().get(str(user_id)) or USER_SESSIONS.get(user_id) or {}
+            apt_id = apt_id or info.get("apt_id", "")
+            apt_title = APARTMENTS.get(apt_id, {}).get("title", "—")
+            guest_name = info.get("full_name") or first_name or f"user_id={user_id}"
+            username = from_user.get("username", "")
+            phone = info.get("phone", "—")
+            uname_line = f" (@{username})" if username else ""
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    "✅ Ваш вопрос передан администратору! Ответ придёт сюда.\n"
+                    f"📞 Если срочно — позвоните: {LANDLORD['phone']} (Владимир)."
+                ),
+            )
+            if ADMIN_USER_ID.isdigit():
+                header = (
+                    f"💬 Вопрос от гостя!\n"
+                    f"• Квартира: {apt_title}\n"
+                    f"• Гость: {guest_name}{uname_line}\n"
+                    f"• Телефон: {phone}"
+                )
+                if text:
+                    header += f"\n\n{text}"
+                reply_btns = [[{"type": "callback", "text": "↩️ Ответить гостю", "payload": f"admin:reply_support:{user_id}:{apt_id}"}]]
+                try:
+                    if q_photo_id:
+                        bot.send_photo(user_id=int(ADMIN_USER_ID), photo=q_photo_id, caption=header[:1024], buttons=reply_btns)
+                    elif q_doc_id:
+                        bot.send_document(user_id=int(ADMIN_USER_ID), document=q_doc_id, caption=header[:1024], buttons=reply_btns)
+                    else:
+                        bot.send_message(user_id=int(ADMIN_USER_ID), text=header, buttons=reply_btns)
+                except Exception as exc:
+                    logger.warning("Не удалось переслать вопрос гостя админу: %s", exc)
             return
 
     # Пересылка 24-часовой ссылки гостю

@@ -173,6 +173,7 @@ BOTHELP_GUIDE_URLS: Dict[str, str] = {
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data" if Path("/app/data").exists() else "./data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 VIDEOS_DB_PATH = DATA_DIR / "tg_videos.json"
+TRASH_VIDEOS_DB_PATH = DATA_DIR / "tg_trash_videos.json"
 BOOKINGS_DB_PATH = DATA_DIR / "tg_bookings.json"
 # ID горничной в MAX (укажите в Bothost -> Переменные окружения -> CLEANER_USER_ID)
 CLEANER_USER_ID = (os.getenv("TG_CLEANER_USER_ID") or os.getenv("CLEANER_USER_ID") or "").strip()
@@ -206,10 +207,141 @@ ADMIN_PAY_REPLY: Dict[int, Dict[str, Any]] = {}
 GUEST_AWAITING_PAYMENT: Dict[int, Dict[str, Any]] = {}
 GUEST_SUPPORT_PENDING: Dict[int, str] = {}
 ADMIN_SUPPORT_REPLY: Dict[int, Dict[str, Any]] = {}
+ADMIN_TRASH_UPLOAD: Dict[int, str] = {}
 GUEST_FEEDBACK_PENDING: Dict[int, Dict[str, Any]] = {}
 YANDEX_REVIEWS_URL = "https://yandex.ru/maps/org/igosti/225686890487/reviews/"
 # Кэш загруженного токена коллажа
 _COLLAGE_TOKEN_CACHE: Optional[str] = None
+
+
+
+TRASH_GROUP_BY_APT: Dict[str, str] = {
+    "1": "zh",
+    "2": "zh",
+    "3": "grand",
+    "4": "a",
+    "5": "a",
+}
+
+TRASH_GROUP_LABELS: Dict[str, str] = {
+    "zh": "156Ж (Жквартира и Жстудия)",
+    "grand": "Grand&Grand (Ибрагимова, 90/2)",
+    "a": "156А (Черника и Оливка)",
+}
+
+
+def load_trash_videos() -> Dict[str, str]:
+    if not TRASH_VIDEOS_DB_PATH.exists():
+        return {}
+    try:
+        data = json.loads(TRASH_VIDEOS_DB_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_trash_videos(data: Dict[str, str]) -> None:
+    TRASH_VIDEOS_DB_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def build_faq_text(topic: str, apt_id: str) -> str:
+    apt_title = APARTMENTS.get(apt_id, {}).get("title", "квартиры")
+    if topic == "wifi":
+        if apt_id == "3":
+            return (
+                f"📶 Wi-Fi — «{apt_title}»\n\n"
+                "• Сеть: Vozduh\n"
+                "• Пароль: 6n5b4v3c2x1z\n\n"
+                "Также в квартире есть QR-код для быстрого подключения."
+            )
+        return (
+            f"📶 Wi-Fi — «{apt_title}»\n\n"
+            "• Сеть: vozduh\n"
+            "• Пароль: 6y5t4r3e2w1q"
+        )
+
+    if topic == "parking":
+        if apt_id == "3":
+            return (
+                f"🅿️ Парковка и въезд — «{apt_title}» (Ибрагимова, 90/2)\n\n"
+                "• Подъедьте к шлагбауму, нажмите кнопку «Секция А» и скажите: «На заселение в 476 кв.».\n"
+                "• В подъезде нажмите кнопку «Консьерж» и скажите: «На заселение в 476 кв.».\n"
+                "• В квартире вас ждёт магнит от шлагбаума и домофона — не забудьте оставить его при выезде!"
+            )
+        if apt_id in {"1", "2"}:
+            return (
+                f"🅿️ Парковка и въезд — «{apt_title}» (Пархоменко, 156Ж)\n\n"
+                "• Въезд в ЖК — по 24-часовой ссылке от администратора: подъедьте к шлагбауму, перейдите по ссылке и нажмите на замочек.\n"
+                "• Если нужна свежая ссылка — нажмите «🔑 Запросить ссылку на домофон/шлагбаум».\n"
+                "• Ближе к дому установлены болларды (выдвижные столбы) — через них проезда нет. Паркуйтесь на любом свободном месте без ограничений и дойдите пешком до самого конца дома (последний подъезд)."
+            )
+        return (
+            f"🅿️ Парковка и въезд — «{apt_title}» (Пархоменко, 156А)\n\n"
+            "• Въезд в ЖК — по 24-часовой ссылке от администратора: подъедьте к шлагбауму, перейдите по ссылке и нажмите на замочек.\n"
+            "• Если нужна свежая ссылка — нажмите «🔑 Запросить ссылку на домофон/шлагбаум».\n"
+            "• Парковка общественная — можно занимать любое свободное место, где нет ограничений."
+        )
+
+    if topic == "appliances":
+        iron_line = (
+            "• Утюг и гладильная доска: в шкафу внутри квартиры."
+            if apt_id == "3"
+            else "• Утюг и гладильная доска: в общем шкафу в коридоре."
+        )
+        coffee_block = ""
+        if apt_id in {"1", "2", "3"}:
+            coffee_block = (
+                "\n\n☕ Кофеварка Kitfort KT-728 (капельная):\n"
+                "1. Залейте воду комнатной температуры в резервуар (не выше отметки MAX; не заливайте горячую воду или молоко).\n"
+                "2. Поставьте воронку с фильтром (ручка в углубление) и насыпьте молотый кофе (~1 ч. л. с горкой на чашку 130 мл).\n"
+                "3. Закройте крышку, поставьте кофейник на платформу и нажмите «Пуск/Стоп».\n"
+                "4. Через ~1 мин после того как кофе перестанет капать — можно разливать. Подогрев работает ~40 минут, затем кофеварка выключится сама."
+            )
+        return (
+            f"📺 Техника и быт — «{apt_title}»\n\n"
+            "🧺 Стиральная машина (внизу): рядом стоит контейнер с гелем и мерным стаканчиком — залейте гель (или засыпьте свой порошок) и положите стаканчик прямо в барабан с бельём.\n\n"
+            "🌬 Сушильная машина (сверху): перед запуском проверьте, что резервуар для воды пуст (он находится там же, где лоток для порошка у стиральной машины — потяните на себя, вылейте воду и вставьте обратно). "
+            "Оптимальный режим: «Сушка в шкаф», уровень сушки — 3-я шкала (время окончания отобразится на дисплее).\n\n"
+            "🔥 Варочная панель: если не включается — возможно, включена защита от детей. Зажмите и удерживайте кнопку «замочек»/«ключик» до звукового сигнала.\n\n"
+            "• Фен: в тумбочке под раковиной в ванной.\n"
+            f"{iron_line}\n"
+            "• Горячая вода / бойлер: если отключили горячую воду и нужен бойлер — напишите администратору."
+            f"{coffee_block}"
+        )
+
+    if topic == "trash":
+        if apt_id == "3":
+            return (
+                f"🗑 Мусорные контейнеры — «{apt_title}»\n\n"
+                "При выходе из подъезда поверните налево — контейнеры расположены рядом с домом.\n"
+                "Большая просьба не оставлять мусор и пищу в квартире после выезда 🙏"
+            )
+        if apt_id in {"1", "2"}:
+            return (
+                f"🗑 Мусорные контейнеры — «{apt_title}»\n\n"
+                "Выйдите из подъезда и пройдите направо вдоль дома мимо парковки — за углом крытая контейнерная площадка.\n"
+                "Большая просьба не оставлять мусор после выезда 🙏"
+            )
+        return (
+            f"🗑 Мусорные контейнеры — «{apt_title}»\n\n"
+            "При выходе из подъезда поверните налево к контейнерной площадке "
+            "(можно также выйти с другой стороны и пройти направо через калитку — подходит магнит от квартиры).\n"
+            "Большая просьба не оставлять мусор после выезда 🙏"
+        )
+    return ""
+
+
+def build_guest_faq_rows(apt_id: str) -> List[List[Dict[str, str]]]:
+    return [
+        [
+            {"type": "callback", "text": "📶 Wi-Fi", "payload": f"faq:wifi:{apt_id}"},
+            {"type": "callback", "text": "🅿️ Парковка", "payload": f"faq:parking:{apt_id}"},
+        ],
+        [
+            {"type": "callback", "text": "📺 Техника и быт", "payload": f"faq:appliances:{apt_id}"},
+            {"type": "callback", "text": "🗑 Мусор", "payload": f"faq:trash:{apt_id}"},
+        ],
+    ]
 
 
 def load_apartment_videos() -> Dict[str, List[Dict[str, str]]]:
@@ -386,13 +518,21 @@ def extract_greeting_name(full_name: str) -> str:
     return parts[0] if parts else "гость"
 
 
-def build_ttlock_period_ms(checkin_str: str, checkout_str: str) -> tuple[int, int, str, str]:
+def get_apt_times(apt_id: str) -> tuple[str, str]:
+    """Возвращает (время заезда, время выезда) для конкретной квартиры."""
+    if str(apt_id) in {"4", "5"}:
+        return ("15:00", "13:00")
+    return (LANDLORD["checkin_time"], LANDLORD["checkout_time"])
+
+
+def build_ttlock_period_ms(checkin_str: str, checkout_str: str, apt_id: str = "") -> tuple[int, int, str, str]:
     ci_dt = parse_date(checkin_str)
     co_dt = parse_date(checkout_str)
     if not ci_dt or not co_dt:
         raise ValueError("Некорректные даты заезда/выезда для TTLock")
-    ci_h, ci_m = map(int, LANDLORD["checkin_time"].split(":"))
-    co_h, co_m = map(int, LANDLORD["checkout_time"].split(":"))
+    ci_str, co_str = get_apt_times(apt_id)
+    ci_h, ci_m = map(int, ci_str.split(":"))
+    co_h, co_m = map(int, co_str.split(":"))
     start_dt = ci_dt.replace(hour=ci_h, minute=ci_m, tzinfo=UFA_TZ) - timedelta(minutes=TTLOCK_BEFORE_CHECKIN_MIN)
     end_dt = co_dt.replace(hour=co_h, minute=co_m, tzinfo=UFA_TZ) + timedelta(minutes=TTLOCK_AFTER_CHECKOUT_MIN)
     return (
@@ -409,6 +549,7 @@ def generate_guest_passcode_for_locks(
     full_name: str,
     checkin_str: str,
     checkout_str: str,
+    apt_id: str = "",
 ) -> tuple[str, str, str]:
     """Создаёт единый 4-значный код (последние 4 цифры телефона, либо случайный при отказе замка)."""
     digits = re.sub(r"\D", "", phone or "")
@@ -420,7 +561,7 @@ def generate_guest_passcode_for_locks(
         if rnd not in candidates:
             candidates.append(rnd)
 
-    start_ms, end_ms, start_label, end_label = build_ttlock_period_ms(checkin_str, checkout_str)
+    start_ms, end_ms, start_label, end_label = build_ttlock_period_ms(checkin_str, checkout_str, apt_id=apt_id)
     last_err: Optional[Exception] = None
     for code_candidate in candidates:
         all_ok = True
@@ -599,8 +740,8 @@ def build_contract_pdf(data: Dict[str, Any], out_path: Path, signed: bool = Fals
         [
             Paragraph("Заезд / Выезд:", table_label),
             Paragraph(
-                f"Заезд: {data['checkin_date']} с {LANDLORD['checkin_time']} &nbsp;|&nbsp; "
-                f"Выезд: {data['checkout_date']} до {LANDLORD['checkout_time']}",
+                f"Заезд: {data['checkin_date']} с {get_apt_times(apt_id)[0]} &nbsp;|&nbsp; "
+                f"Выезд: {data['checkout_date']} до {get_apt_times(apt_id)[1]}",
                 table_val,
             ),
         ],
@@ -638,8 +779,8 @@ def build_contract_pdf(data: Dict[str, Any], out_path: Path, signed: bool = Fals
                 f"1.1. Наймодатель предоставляет Нанимателю за плату во временное владение и пользование "
                 f"для временного проживания жилое помещение, расположенное по адресу: {apt['address']} "
                 f"(далее — «Квартира»), а Наниматель обязуется своевременно вносить плату и соблюдать условия договора.",
-                f"1.2. Срок найма: с {data['checkin_date']} (время заезда с {LANDLORD['checkin_time']}) "
-                f"по {data['checkout_date']} (расчётный час выезда до {LANDLORD['checkout_time']}).",
+                f"1.2. Срок найма: с {data['checkin_date']} (время заезда с {get_apt_times(apt_id)[0]}) "
+                f"по {data['checkout_date']} (расчётный час выезда до {get_apt_times(apt_id)[1]}).",
                 "1.3. Ранний заезд и поздний выезд согласовываются с Наймодателем заранее при наличии возможности.",
             ],
         ),
@@ -800,7 +941,7 @@ OFFER_FULL_TEXT = (
     "ПУБЛИЧНАЯ ОФЕРТА И СОГЛАСИЕ НА ОБРАБОТКУ ПЕРСОНАЛЬНЫХ ДАННЫХ\n\n"
     f"1. Оператор ПДн и Наймодатель: {LANDLORD['name']}, ИНН {LANDLORD['inn']}, тел. {LANDLORD['phone']}.\n"
     "2. Предмет оферты: заключение договора краткосрочного найма жилого помещения на условиях, "
-    "указанных в формируемом договоре (заезд с 14:00, выезд до 12:00, запрет курения и вечеринок, "
+    "указанных в формируемом договоре (заезд с 14:00 / 15:00, выезд до 12:00 / 13:00 — в зависимости от квартиры, запрет курения и вечеринок, "
     "режим тишины с 23:00 до 08:00). Акцептом оферты является нажатие кнопки согласия и подписание договора ПЭП в MAX.\n"
     "3. Персональные данные: ФИО, серия и номер паспорта, фото разворота паспорта, номер телефона, "
     "даты заезда/выезда и ID пользователя MAX.\n"
@@ -1047,8 +1188,8 @@ def show_confirmation(bot: TelegramBotClient, user_id: int, session: Dict[str, A
         f"• ФИО: {session['full_name']}\n"
         f"• Паспорт: {session.get('passport', '—')}\n"
         f"• Фото паспорта: {'прикреплено' if session.get('passport_photo_id') else 'не прикреплено'}\n"
-        f"• Дата заезда: {session['checkin_date']} (с {LANDLORD['checkin_time']})\n"
-        f"• Дата выезда: {session['checkout_date']} (до {LANDLORD['checkout_time']})\n"
+        f"• Дата заезда: {session['checkin_date']} (с {get_apt_times(session.get('apt_id', ''))[0]})\n"
+        f"• Дата выезда: {session['checkout_date']} (до {get_apt_times(session.get('apt_id', ''))[1]})\n"
         f"• Сервис бронирования: {session['booking_source']}\n"
         f"• Стоимость проживания: {session['price']} руб.\n\n"
         "Всё верно?"
@@ -1250,6 +1391,7 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                                 full_name=info.get("full_name", ""),
                                 checkin_str=info.get("checkin_date", ""),
                                 checkout_str=info.get("checkout_date", ""),
+                                apt_id=apt_id,
                             )
                             msg_lines.append(
                                 f"\n🔑 Ваш персональный код от двери: {code}#\n"
@@ -1292,6 +1434,7 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                     if apt_id != "3":
                         buttons.append([{"type": "callback", "text": "🔑 Запросить ссылку на домофон/шлагбаум", "payload": f"req_intercom:{apt_id}"}])
                     buttons.append([{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}])
+                    buttons.extend(build_guest_faq_rows(apt_id))
                     buttons.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:support:{apt_id}"}])
                     bot.send_message(user_id=guest_id, text="\n".join(msg_lines), buttons=buttons)
 
@@ -1497,6 +1640,26 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 ),
                 buttons=[[{"type": "callback", "text": "❌ Отмена", "payload": "admin:cancel_link"}]],
             )
+        elif payload.startswith("faq:"):
+            parts = payload.split(":")
+            topic = parts[1] if len(parts) > 1 else ""
+            apt_id = parts[2] if len(parts) > 2 else ""
+            if not apt_id:
+                info = APPROVED_GUESTS.get(user_id) or load_bookings().get(str(user_id)) or {}
+                apt_id = info.get("apt_id", "")
+            faq_text = build_faq_text(topic, apt_id)
+            if faq_text:
+                nav_rows = build_guest_faq_rows(apt_id)
+                nav_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:support:{apt_id}"}])
+                if topic == "trash":
+                    grp = TRASH_GROUP_BY_APT.get(apt_id, "")
+                    trash_fid = load_trash_videos().get(grp, "")
+                    if trash_fid:
+                        try:
+                            bot.send_video(user_id=user_id, file_id=trash_fid, caption="Видеоинструкция: расположение мусорных контейнеров")
+                        except Exception as exc:
+                            logger.warning("Не удалось отправить видео мусорных контейнеров: %s", exc)
+                bot.send_message(user_id=user_id, text=faq_text, buttons=nav_rows)
         elif payload == "admin:cancel_link":
             ADMIN_LINK_REPLY.pop(user_id, None)
             bot.send_message(user_id=user_id, text="Отправка ссылки отменена.")
@@ -1691,6 +1854,25 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
         if phone:
             complete_signature(bot, user_id, session, phone)
             return
+
+    # Загрузка видео расположения мусорных контейнеров (/settrash zh|a|grand)
+    if is_admin and user_id in ADMIN_TRASH_UPLOAD:
+        if text.lower() in {"/cancel", "отмена"}:
+            ADMIN_TRASH_UPLOAD.pop(user_id, None)
+            bot.send_message(user_id=user_id, text="Загрузка видео мусорки отменена.")
+            return
+        if msg.get("video"):
+            grp = ADMIN_TRASH_UPLOAD.pop(user_id)
+            fid = msg["video"].get("file_id", "")
+            if fid:
+                tv = load_trash_videos()
+                tv[grp] = fid
+                save_trash_videos(tv)
+                bot.send_message(
+                    user_id=user_id,
+                    text=f"✅ Видео мусорных контейнеров сохранено для: {TRASH_GROUP_LABELS.get(grp, grp)}!",
+                )
+                return
 
     # Загрузка видео/фото администратором (/setvideo 1..5)
     if is_admin and user_id in ADMIN_VIDEO_UPLOAD:
@@ -1922,6 +2104,7 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 "• /setvideo 1..5 — добавить видео/фото инструкции для квартиры\n"
                 "• /videos — сколько материалов сохранено по каждой квартире\n"
                 "• /clearvideo 1..5 — очистить материалы квартиры\n"
+                "• /settrash zh | a | grand — загрузить видео мусорки (156Ж, 156А, Grand&Grand)\n"
                 "• /done — завершить загрузку\n"
                 "• /myid — показать ваш Telegram user_id"
             ),
@@ -1934,6 +2117,27 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
         for aid, apt in APARTMENTS.items():
             lines.append(f"• {aid}. {apt['title']}: {len(all_v.get(aid, []))} шт.")
         bot.send_message(user_id=user_id, text="\n".join(lines))
+        return
+
+    if is_admin and text.lower().startswith("/settrash"):
+        parts = text.split(maxsplit=1)
+        grp = parts[1].strip().lower() if len(parts) > 1 else ""
+        if grp not in TRASH_GROUP_LABELS:
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    "Укажите адрес после команды:\n"
+                    "• /settrash zh — 156Ж (Жквартира и Жстудия)\n"
+                    "• /settrash a — 156А (Черника и Оливка)\n"
+                    "• /settrash grand — Grand&Grand (Ибрагимова, 90/2)"
+                ),
+            )
+            return
+        ADMIN_TRASH_UPLOAD[user_id] = grp
+        bot.send_message(
+            user_id=user_id,
+            text=f"Отправьте видео мусорных контейнеров для «{TRASH_GROUP_LABELS[grp]}» (для отмены — /cancel).",
+        )
         return
 
     if is_admin and text.lower().startswith("/setvideo"):
@@ -2185,12 +2389,16 @@ def checkout_reminder_loop(bot: TelegramBotClient) -> None:
                 if rec.get("checkout_date") != today_str:
                     continue
                 magnets_note = " и не забудьте оставить магниты в квартире" if apt_id == "3" else ""
-                if not rec.get("reminded_morning") and rem_minutes <= now_minutes < late_minutes:
+                _, apt_co_time = get_apt_times(apt_id)
+                co_h_apt, co_m_apt = map(int, apt_co_time.split(":"))
+                apt_late_minutes = co_h_apt * 60 + co_m_apt + 5
+                apt_rem_minutes = co_h_apt * 60 + co_m_apt - 90 if apt_id in {"4", "5"} else rem_minutes
+                if not rec.get("reminded_morning") and apt_rem_minutes <= now_minutes < apt_late_minutes:
                     try:
                         bot.send_message(
                             user_id=guest_id,
                             text=(
-                                f"Доброе утро, {greeting}! Напоминаем, что выезд из «{apt_title}» сегодня до 12:00.\n"
+                                f"Доброе утро, {greeting}! Напоминаем, что выезд из «{apt_title}» сегодня до {apt_co_time}.\n"
                                 f"Пожалуйста, проверьте личные вещи, вынесите мусор{magnets_note} и закройте дверь.\n\n"
                                 "🔐 Как только освободите квартиру — нажмите кнопку «✅ Я выехал» ниже: "
                                 "это сразу запустит проверку номера и ускорит возврат вашего залога!"
@@ -2204,7 +2412,7 @@ def checkout_reminder_loop(bot: TelegramBotClient) -> None:
                         changed = True
                     except Exception as exc:
                         logger.warning("Не удалось отправить утреннее напоминание %s: %s", guest_id, exc)
-                elif not rec.get("reminded_late") and now_minutes >= late_minutes:
+                elif not rec.get("reminded_late") and now_minutes >= apt_late_minutes:
                     try:
                         bot.send_message(
                             user_id=guest_id,
@@ -2218,7 +2426,7 @@ def checkout_reminder_loop(bot: TelegramBotClient) -> None:
                             ],
                         )
                         overdue_text = (
-                            f"⚠️ Гость ещё не нажал «Я выехал» (после 12:05):\n"
+                            f"⚠️ Гость ещё не нажал «Я выехал» (после {co_h_apt:02d}:{co_m_apt + 5:02d}):\n"
                             f"• Квартира: {apt_title}\n"
                             f"• Гость: {rec.get('full_name', '')}\n"
                             f"• Телефон: {rec.get('phone', '—')}"

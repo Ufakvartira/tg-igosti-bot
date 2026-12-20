@@ -433,6 +433,8 @@ DEFAULT_UFA_AFISHA = (
     "• «Мегаполис» (ул. Менделеева, 137) — боулинг, автоматы, кино.\n"
     "• «Весёлый Роджер» (парк Якутова) — боулинг, автоматы и прогулка по парку.\n\n"
     "🧖 Бани и тёплые бассейны:\n"
+    "• «Уфимские бани» (б-р Ибрагимова, 88, ТЦ «Три кита», 2 эт. — совсем рядом с квартирами!) — "
+    "большая парная, купель, джакузи, ресторан. Пн, ср–пт 12:00–24:00; вт (женский день), сб–вс 10:00–24:00.\n"
     "• «Малина» (ул. Герцена, 53А) — парные, бассейн, бильярд (800–2 600 ₽/час).\n"
     "• «Свояк» (ул. Энтузиастов, 3) — 5 залов, крытый бассейн, бильярд (1 000–1 800 ₽/час).\n"
     "• За городом: «Берлога» (Кармаскалинский р-н), «Два Озера» (Нагаево), «Близкий круг» (Чесноковка).\n\n"
@@ -535,16 +537,21 @@ def get_live_afisha_for_guest(guest_info: Dict[str, Any]) -> str:
         "ВАЖНО: НЕ упоминай Яндекс Афишу, НЕ вставляй ссылки на сайты и НЕ используй звёздочки для жирного текста. "
         "Пиши кратко и чисто (до 1800 символов)."
     )
-    live_text = call_gemini(prompt, use_search=True, timeout=40)
+    live_text = call_gemini(prompt, use_search=True, timeout=35)
     if live_text:
         header = f"🎭 Афиша Уфы ({start_lbl} — {end_lbl})\n\n"
-        full_text = header + live_text[:3200]
+        baths_note = (
+            "\n\n🧖 Рядом с квартирами: «Уфимские бани» — б-р Ибрагимова, 88 "
+            "(ТЦ «Три кита», 2 эт., парная, купель, джакузи)."
+        )
+        full_text = header + live_text[:3100] + baths_note
         cache[cache_key] = {"ts": time.time(), "text": full_text}
         try:
             AFISHA_CACHE_PATH.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
             pass
         return full_text
+    logger.warning("Живая афиша Gemini не получена (%s) — отправляю резервную подборку.", cache_key)
     return DEFAULT_UFA_AFISHA
 
 

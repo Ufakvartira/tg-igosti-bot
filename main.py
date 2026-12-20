@@ -217,6 +217,7 @@ VIDEOS_DB_PATH = DATA_DIR / "tg_videos.json"
 TRASH_VIDEOS_DB_PATH = DATA_DIR / "tg_trash_videos.json"
 AFISHA_DB_PATH = DATA_DIR / "tg_afisha.json"
 AFISHA_CACHE_PATH = DATA_DIR / "tg_afisha_cache.json"
+SIGHTS_DB_PATH = DATA_DIR / "tg_sights.json"
 BOOKINGS_DB_PATH = DATA_DIR / "tg_bookings.json"
 # ID горничной в MAX (укажите в Bothost -> Переменные окружения -> CLEANER_USER_ID)
 CLEANER_USER_ID = (os.getenv("TG_CLEANER_USER_ID") or os.getenv("CLEANER_USER_ID") or "").strip()
@@ -253,6 +254,7 @@ ADMIN_SUPPORT_REPLY: Dict[int, Dict[str, Any]] = {}
 ADMIN_TRASH_UPLOAD: Dict[int, str] = {}
 ADMIN_AFISHA_EDIT: Dict[int, bool] = {}
 GUEST_AI_PENDING: Dict[int, str] = {}
+ADMIN_SIGHT_UPLOAD: Dict[int, bool] = {}
 GUEST_FEEDBACK_PENDING: Dict[int, Dict[str, Any]] = {}
 YANDEX_REVIEWS_URL = "https://yandex.ru/maps/org/igosti/225686890487/reviews/"
 # Кэш загруженного токена коллажа
@@ -424,6 +426,8 @@ def build_apartment_ai_system_prompt(apt_id: str) -> str:
             f"{build_faq_text('parking', apt_id)}\n\n"
             f"{build_faq_text('appliances', apt_id)}\n\n"
             f"{build_faq_text('trash', apt_id)}\n\n"
+            f"{build_nearby_text(apt_id)}\n\n"
+            f"{build_groceries_text(apt_id)}\n\n"
             "Дополнительные услуги:\n"
             f"{upsell_list}\n"
             "(Детской кроватки и дополнительного спального места нет; трансфера нет.)\n\n"
@@ -528,6 +532,92 @@ def build_upsell_rows(apt_id: str) -> List[List[Dict[str, str]]]:
     ]
 
 
+
+
+DEFAULT_UFA_SIGHTS = (
+    "📸 Главные достопримечательности Уфы\n\n"
+    "1. Парк им. И. Якутова (рядом с квартирами!) — озеро, прогулочные аллеи и семейный отдых.\n"
+    "2. Памятник Салавату Юлаеву — главный символ Уфы и лучшая смотровая площадка над рекой Белой.\n"
+    "3. Арт-КВАДРАТ — атмосферное городское пространство в историческом центре с кафе, стрит-артом и событиями.\n"
+    "4. Набережная реки Белой — просторный променад для прогулок и красивых фото.\n"
+    "5. Монумент Дружбы — знаковый исторический памятник на берегу реки Белой.\n"
+    "6. Мечеть «Ляля-Тюльпан» — узнаваемая архитектура в форме раскрывшегося бутона тюльпана.\n"
+    "7. «Уфа-Арена» — главная спортивная и концертная площадка, домашняя арена ХК «Салават Юлаев».\n"
+    "8. «Огни Уфы» — популярный развлекательный комплекс и концертная площадка (концерты, стендап, шоу)."
+)
+
+
+def load_sights() -> List[Dict[str, str]]:
+    if not SIGHTS_DB_PATH.exists():
+        return []
+    try:
+        data = json.loads(SIGHTS_DB_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_sights(items: List[Dict[str, str]]) -> None:
+    SIGHTS_DB_PATH.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def build_nearby_text(apt_id: str) -> str:
+    apt_title = APARTMENTS.get(apt_id, {}).get("title", "квартиры")
+    if apt_id == "3":
+        cafe_block = (
+            "☕ Кофе и завтраки:\n"
+            "• «Не просто кофе» — б-р Ибрагимова, 90/2, 1 этаж (прямо в вашем доме!).\n"
+            "• Пекарня «Смена вкуса» — ул. Пархоменко, 156, 1 этаж (сырники, скрэмбл, каши, выпечка, кофе, ланчи).\n"
+            "• «Бистро Ланч» — ул. Пархоменко, 156, 3 этаж (ТЦ «ЯЙ», быстрый обед).\n"
+            "• «Брауни» — пекарня-кондитерская возле парка им. И. Якутова (ул. Ленина, 75 — свежая выпечка, десерты, завтраки).\n"
+            "• Кафе «Борисов» — ул. Пархоменко, 156Б."
+        )
+    else:
+        cafe_block = (
+            "☕ Кофе, завтраки и обед:\n"
+            "• Пекарня «Смена вкуса» — ул. Пархоменко, 156, 1 этаж (сырники, скрэмбл, каши, выпечка, кофе, ланчи).\n"
+            "• «Бистро Ланч» — ул. Пархоменко, 156, 3 этаж (ТЦ «ЯЙ», быстрый обед).\n"
+            "• «Не просто кофе» — б-р Ибрагимова, 90/2, 1 этаж (рядом в соседнем ЖК).\n"
+            "• «Брауни» — пекарня-кондитерская возле парка им. И. Якутова (ул. Ленина, 75 — свежая выпечка, десерты, завтраки).\n"
+            "• Кафе «Борисов» — ул. Пархоменко, 156Б."
+        )
+    return (
+        f"🍽 Где поесть и что рядом — «{apt_title}»\n\n"
+        f"{cafe_block}\n\n"
+        "🛒 Продукты и покупки (всё рядом — ТЦ «ЯЙ», ул. Пархоменко, 156):\n"
+        "• Гипермаркет «Лента» — 1 этаж, ежедневно 08:00–23:00.\n"
+        "• Банкоматы на 1 этаже: Т-Банк, Сбербанк, Уралсиб, Газпромбанк.\n"
+        "• DNS (техника, 2 этаж), Rich Family (детские товары) и фудкорт (3 этаж).\n\n"
+        "💊 Аптеки:\n"
+        "• «Фармленд» — ул. Пархоменко, 156, 1 этаж (08:00–23:00).\n"
+        "• «Фармленд» (круглосуточная 24/7) — ул. Айская, 72.\n\n"
+        "💡 Ищете что-то конкретное (пицца, роллы, завтрак с детьми)? "
+        "Нажмите «🤖 Спросить ИИ-помощника» ниже — он подберёт вариант под ваш вкус!"
+    )
+
+
+def build_groceries_text(apt_id: str) -> str:
+    apt_title = APARTMENTS.get(apt_id, {}).get("title", "квартиры")
+    if apt_id == "3":
+        header_note = "Ближе всего к Grand&Grand (б-р Ибрагимова, 90/2) — «Монетка», «Лента» и доставка «Самокат»:"
+    else:
+        header_note = "Ближе всего к квартирам на ул. Пархоменко — гипермаркет «Лента» (ТЦ «ЯЙ») и доставка «Самокат»:"
+    return (
+        f"🛒 Продукты рядом — «{apt_title}»\n"
+        f"{header_note}\n\n"
+        "• Гипермаркет «Лента» — ул. Пархоменко, 156, 1 этаж (ТЦ «ЯЙ»), ежедневно 08:00–23:00. "
+        "Большой выбор продуктов, готовая еда, рядом банкоматы и аптека.\n"
+        "• «Монетка» — б-р Ибрагимова, 88, 1 этаж (ТЦ «Три кита»), ежедневно 08:00–23:00. "
+        "Ближайшая к Grand&Grand! (Ещё одна: б-р Ибрагимова, 19А.)\n"
+        "• «Чижик» — б-р Ибрагимова, 57, 1 этаж, ежедневно 09:00–21:00. "
+        "Выгодные цены на базовые продукты.\n"
+        "• «Пятёрочка» — б-р Ибрагимова, 21, ежедневно 08:00–23:00. "
+        "(Обратите внимание: старая точка на ул. Пархоменко, 156/1 закрыта.)\n"
+        "• «Самокат» — быстрая доставка продуктов и готовой еды от 15 минут прямо до двери "
+        "через приложение «Самокат» (даркстор рядом, на б-р Ибрагимова, 88)."
+    )
+
+
 def build_guest_faq_rows(apt_id: str) -> List[List[Dict[str, str]]]:
     return [
         [
@@ -543,6 +633,11 @@ def build_guest_faq_rows(apt_id: str) -> List[List[Dict[str, str]]]:
             {"type": "callback", "text": "🎭 Афиша Уфы", "payload": f"afisha:view:{apt_id}"},
         ],
         [
+            {"type": "callback", "text": "🍽 Где поесть / рядом", "payload": f"nearby:view:{apt_id}"},
+            {"type": "callback", "text": "📸 Достопримечательности", "payload": f"sights:view:{apt_id}"},
+        ],
+        [
+            {"type": "callback", "text": "🛒 Продукты", "payload": f"groceries:view:{apt_id}"},
             {"type": "callback", "text": "🤖 Спросить ИИ-помощника", "payload": f"guest:ai:{apt_id}"},
         ],
     ]
@@ -1326,10 +1421,15 @@ def start_apartment_menu(bot: TelegramBotClient, user_id: int, first_name: str =
     if not edit_mode:
         buttons.append([
             {"type": "callback", "text": "🎭 Афиша Уфы", "payload": "afisha:view:"},
-            {"type": "callback", "text": "🤖 Спросить ИИ", "payload": "guest:ai:"},
+            {"type": "callback", "text": "🍽 Где поесть", "payload": "nearby:view:"},
         ])
         buttons.append([
-            {"type": "callback", "text": "💬 Задать вопрос администратору", "payload": "guest:support"},
+            {"type": "callback", "text": "🛒 Продукты", "payload": "groceries:view:"},
+            {"type": "callback", "text": "📸 Достопримечательности", "payload": "sights:view:"},
+        ])
+        buttons.append([
+            {"type": "callback", "text": "🤖 Спросить ИИ", "payload": "guest:ai:"},
+            {"type": "callback", "text": "💬 Задать вопрос админу", "payload": "guest:support"},
         ])
     if not edit_mode and COLLAGE_PATH.exists():
         try:
@@ -1900,6 +2000,40 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                         buttons=[[{"type": "callback", "text": "↩️ Ответить гостю", "payload": f"admin:reply_support:{user_id}:{apt_id}"}]],
                     )
                 notify_admin_max(req_text + "\n\nОткройте Telegram, чтобы ответить гостю.")
+        elif payload.startswith("sights:view:"):
+            info = APPROVED_GUESTS.get(user_id) or load_bookings().get(str(user_id)) or {}
+            apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
+            apt_id = apt_id or info.get("apt_id", "")
+            nav_rows = build_guest_faq_rows(apt_id)
+            nav_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:support:{apt_id}"}])
+            sights = load_sights()
+            if sights:
+                for idx, item in enumerate(sights, start=1):
+                    try:
+                        bot.send_photo(
+                            user_id=user_id,
+                            photo=item["file_id"],
+                            caption=(item.get("caption") or f"Достопримечательность Уфы #{idx}")[:1024],
+                        )
+                    except Exception as exc:
+                        logger.warning("Не удалось отправить фото достопримечательности #%s: %s", idx, exc)
+                bot.send_message(user_id=user_id, text="Куда хотите заглянуть ещё? Выберите раздел ниже:", buttons=nav_rows)
+            else:
+                bot.send_message(user_id=user_id, text=DEFAULT_UFA_SIGHTS, buttons=nav_rows)
+        elif payload.startswith("nearby:view:"):
+            info = APPROVED_GUESTS.get(user_id) or load_bookings().get(str(user_id)) or {}
+            apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
+            apt_id = apt_id or info.get("apt_id", "")
+            nav_rows = build_guest_faq_rows(apt_id)
+            nav_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:support:{apt_id}"}])
+            bot.send_message(user_id=user_id, text=build_nearby_text(apt_id), buttons=nav_rows)
+        elif payload.startswith("groceries:view:"):
+            info = APPROVED_GUESTS.get(user_id) or load_bookings().get(str(user_id)) or {}
+            apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
+            apt_id = apt_id or info.get("apt_id", "")
+            nav_rows = build_guest_faq_rows(apt_id)
+            nav_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:support:{apt_id}"}])
+            bot.send_message(user_id=user_id, text=build_groceries_text(apt_id), buttons=nav_rows)
         elif payload.startswith("afisha:view:"):
             info = APPROVED_GUESTS.get(user_id) or load_bookings().get(str(user_id)) or {}
             apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
@@ -2164,6 +2298,24 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
         save_afisha_text(text)
         bot.send_message(user_id=user_id, text="✅ Афиша Уфы обновлена! Гости уже видят новую подборку по кнопке «🎭 Афиша Уфы».")
         return
+
+    # Загрузка фото достопримечательностей Уфы (/setsight)
+    if is_admin and user_id in ADMIN_SIGHT_UPLOAD:
+        if text.lower() in {"/done", "/cancel", "готово", "отмена"}:
+            ADMIN_SIGHT_UPLOAD.pop(user_id, None)
+            bot.send_message(user_id=user_id, text=f"✅ Готово! Сохранено фото достопримечательностей: {len(load_sights())} шт.")
+            return
+        if msg.get("photo"):
+            fid = msg["photo"][-1].get("file_id", "")
+            if fid:
+                items = load_sights()
+                items.append({"file_id": fid, "caption": text or f"Достопримечательность Уфы #{len(items) + 1}"})
+                save_sights(items)
+                bot.send_message(
+                    user_id=user_id,
+                    text=f"📸 Фото #{len(items)} сохранено! Пришлите следующее фото с подписью или отправьте /done.",
+                )
+                return
 
     # Загрузка видео расположения мусорных контейнеров (/settrash zh|a|grand)
     if is_admin and user_id in ADMIN_TRASH_UPLOAD:
@@ -2440,6 +2592,8 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 "• /settrash zh | a | grand — загрузить видео мусорки (156Ж, 156А, Grand&Grand)\n"
                 "• /setafisha — обновить текст афиши Уфы (вставьте подборку)\n"
                 "• /clearafisha — сбросить афишу к стандартному тексту\n"
+                "• /setsight — добавить фото достопримечательности Уфы с подписью (/done — завершить)\n"
+                "• /clearsights — очистить фото достопримечательностей\n"
                 "• /done — завершить загрузку\n"
                 "• /myid — показать ваш Telegram user_id"
             ),
@@ -2452,6 +2606,22 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
         for aid, apt in APARTMENTS.items():
             lines.append(f"• {aid}. {apt['title']}: {len(all_v.get(aid, []))} шт.")
         bot.send_message(user_id=user_id, text="\n".join(lines))
+        return
+
+    if is_admin and text.lower() == "/setsight":
+        ADMIN_SIGHT_UPLOAD[user_id] = True
+        bot.send_message(
+            user_id=user_id,
+            text=(
+                "Присылайте фото достопримечательностей Уфы с короткой подписью (название + 1–2 строки описания).\n"
+                "Когда закончите — отправьте /done."
+            ),
+        )
+        return
+
+    if is_admin and text.lower() == "/clearsights":
+        save_sights([])
+        bot.send_message(user_id=user_id, text="🗑 Список фото достопримечательностей очищен.")
         return
 
     if is_admin and text.lower() == "/setafisha":

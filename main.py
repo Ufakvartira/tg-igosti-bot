@@ -57,13 +57,15 @@ MAX_API_BASE = os.getenv("MAX_API_BASE", "https://platform-api2.max.ru").rstrip(
 # ИИ-консультант и живая афиша Уфы (Google Gemini API)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip()
+GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash").strip()
 
 
-def call_gemini(prompt: str, system_instruction: str = "", use_search: bool = False, timeout: int = 35) -> str:
-    """Вызывает Google Gemini API (с опциональным поиском Google Search для живой афиши)."""
+def call_gemini(prompt: str, system_instruction: str = "", use_search: bool = False, timeout: int = 25) -> str:
+    """Вызывает Google Gemini API с автоповтором и резервной моделью при сбоях/перегрузке."""
     if not GEMINI_API_KEY:
+        logger.warning("Gemini API пропущен: GEMINI_API_KEY не задан.")
         return ""
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+
     payload: Dict[str, Any] = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
     }
@@ -71,29 +73,67 @@ def call_gemini(prompt: str, system_instruction: str = "", use_search: bool = Fa
         payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
     if use_search:
         payload["tools"] = [{"google_search": {}}]
-    try:
-        resp = requests.post(
-            url,
-            headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
-            json=payload,
-            timeout=timeout,
-        )
-        if not (200 <= resp.status_code < 300):
-            logger.warning("Gemini API ошибка HTTP %s: %s", resp.status_code, resp.text[:300])
-            return ""
-        data = resp.json()
-        cands = data.get("candidates") or []
-        if not cands:
-            return ""
-        parts = (cands[0].get("content") or {}).get("parts") or []
-        text_chunks = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
-        out = "\n".join(text_chunks).strip()
-        # Убираем markdown-звёздочки для аккуратного отображения в Telegram
-        out = out.replace("**", "")
-        return out
-    except Exception as exc:
-        logger.warning("Ошибка обращения к Gemini API: %s", exc)
-        return ""
+
+    models_to_try = [GEMINI_MODEL]
+    if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
+        models_to_try.append(GEMINI_FALLBACK_MODEL)
+
+    retry_statuses = {429, 500, 502, 503, 504}
+    for model_name in models_to_try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        for attempt in range(2):
+            try:
+                resp = requests.post(
+                    url,
+                    headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
+                    json=payload,
+                    timeout=timeout,
+                )
+                if not (200 <= resp.status_code < 300):
+                    logger.warning(
+                        "Gemini API (%s, попытка %s) HTTP %s: %s",
+                        model_name, attempt + 1, resp.status_code, resp.text[:300],
+                    )
+                    if resp.status_code in retry_statuses and attempt == 0:
+                        time.sleep(1.5)
+                        continue
+                    break
+
+                data = resp.json()
+                cands = data.get("candidates") or []
+                if not cands:
+                    logger.warning(
+                        "Gemini API (%s) вернул пустой candidates: promptFeedback=%s",
+                        model_name, data.get("promptFeedback"),
+                    )
+                    break
+
+                cand0 = cands[0]
+                parts = (cand0.get("content") or {}).get("parts") or []
+                text_chunks = [
+                    p.get("text", "")
+                    for p in parts
+                    if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                ]
+                out = "\n".join(text_chunks).strip().replace("**", "")
+                if out:
+                    return out
+
+                logger.warning(
+                    "Gemini API (%s) вернул пустой текст (finishReason=%s, parts=%s)",
+                    model_name, cand0.get("finishReason"), len(parts),
+                )
+                if attempt == 0:
+                    time.sleep(1.0)
+                    continue
+                break
+            except Exception as exc:
+                logger.warning("Ошибка обращения к Gemini API (%s, попытка %s): %s", model_name, attempt + 1, exc)
+                if attempt == 0:
+                    time.sleep(1.5)
+                    continue
+                break
+    return ""
 
 
 def notify_admin_max(text: str) -> None:
@@ -253,7 +293,6 @@ GUEST_SUPPORT_PENDING: Dict[int, str] = {}
 ADMIN_SUPPORT_REPLY: Dict[int, Dict[str, Any]] = {}
 ADMIN_TRASH_UPLOAD: Dict[int, str] = {}
 ADMIN_AFISHA_EDIT: Dict[int, bool] = {}
-GUEST_AI_PENDING: Dict[int, str] = {}
 ADMIN_SIGHT_UPLOAD: Dict[int, bool] = {}
 GUEST_FEEDBACK_PENDING: Dict[int, Dict[str, Any]] = {}
 YANDEX_REVIEWS_URL = "https://yandex.ru/maps/org/igosti/225686890487/reviews/"
@@ -591,8 +630,7 @@ def build_nearby_text(apt_id: str) -> str:
         "💊 Аптеки:\n"
         "• «Фармленд» — ул. Пархоменко, 156, 1 этаж (08:00–23:00).\n"
         "• «Фармленд» (круглосуточная 24/7) — ул. Айская, 72.\n\n"
-        "💡 Ищете что-то конкретное (пицца, роллы, завтрак с детьми)? "
-        "Нажмите «🤖 Спросить ИИ-помощника» ниже — он подберёт вариант под ваш вкус!"
+        "💡 Нужны ближайшие супермаркеты или доставка? Нажмите «🛒 Продукты» ниже!"
     )
 
 
@@ -638,7 +676,6 @@ def build_guest_faq_rows(apt_id: str) -> List[List[Dict[str, str]]]:
         ],
         [
             {"type": "callback", "text": "🛒 Продукты", "payload": f"groceries:view:{apt_id}"},
-            {"type": "callback", "text": "🤖 Спросить ИИ-помощника", "payload": f"guest:ai:{apt_id}"},
         ],
     ]
 
@@ -1428,8 +1465,7 @@ def start_apartment_menu(bot: TelegramBotClient, user_id: int, first_name: str =
             {"type": "callback", "text": "📸 Достопримечательности", "payload": "sights:view:"},
         ])
         buttons.append([
-            {"type": "callback", "text": "🤖 Спросить ИИ", "payload": "guest:ai:"},
-            {"type": "callback", "text": "💬 Задать вопрос админу", "payload": "guest:support"},
+            {"type": "callback", "text": "💬 Задать вопрос администратору", "payload": "guest:support"},
         ])
     if not edit_mode and COLLAGE_PATH.exists():
         try:
@@ -2043,36 +2079,6 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
             if GEMINI_API_KEY and not AFISHA_DB_PATH.exists():
                 bot.send_message(user_id=user_id, text="⏳ Подбираю свежую афишу Уфы под ваши даты...")
             bot.send_message(user_id=user_id, text=get_live_afisha_for_guest(info), buttons=nav_rows)
-        elif payload == "guest:ai" or payload.startswith("guest:ai:"):
-            if not GEMINI_API_KEY:
-                bot.send_message(
-                    user_id=user_id,
-                    text="ИИ-помощник сейчас настраивается. Вы можете задать вопрос напрямую администратору!",
-                    buttons=[[{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": "guest:support"}]],
-                )
-            else:
-                parts = payload.split(":", 2)
-                apt_id = parts[2] if len(parts) > 2 else ""
-                if not apt_id:
-                    info = APPROVED_GUESTS.get(user_id) or PENDING_APPROVALS.get(user_id) or load_bookings().get(str(user_id)) or {}
-                    apt_id = info.get("apt_id", "")
-                GUEST_AI_PENDING[user_id] = apt_id
-                GUEST_SUPPORT_PENDING.pop(user_id, None)
-                bot.send_message(
-                    user_id=user_id,
-                    text=(
-                        "🤖 Напишите любой вопрос про квартиру, технику, Wi-Fi, парковку или Уфу — "
-                        "я отвечу за пару секунд!\n"
-                        "Для завершения нажмите «❌ Выйти из ИИ-чата»."
-                    ),
-                    buttons=[
-                        [{"type": "callback", "text": "💬 Позвать администратора", "payload": f"guest:support:{apt_id}" if apt_id else "guest:support"}],
-                        [{"type": "callback", "text": "❌ Выйти из ИИ-чата", "payload": "guest:cancel_ai"}],
-                    ],
-                )
-        elif payload == "guest:cancel_ai":
-            GUEST_AI_PENDING.pop(user_id, None)
-            bot.send_message(user_id=user_id, text="Диалог с ИИ-помощником завершён. Если что — я всегда рядом!")
         elif payload.startswith("faq:"):
             parts = payload.split(":")
             topic = parts[1] if len(parts) > 1 else ""
@@ -2487,29 +2493,6 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
             except Exception as exc:
                 bot.send_message(user_id=user_id, text=f"⚠️ Не удалось отправить ответ: {exc}")
             return
-
-    # ИИ-консультант 24/7 по базе квартир
-    if user_id in GUEST_AI_PENDING and text and not text.startswith("/start"):
-        if text.lower() in {"/cancel", "отмена", "выход"}:
-            GUEST_AI_PENDING.pop(user_id, None)
-            bot.send_message(user_id=user_id, text="Диалог с ИИ-помощником завершён.")
-            return
-        apt_id = GUEST_AI_PENDING.get(user_id, "")
-        sys_prompt = build_apartment_ai_system_prompt(apt_id)
-        answer = call_gemini(text, system_instruction=sys_prompt, use_search=False, timeout=30)
-        ai_btns = [
-            [{"type": "callback", "text": "💬 Позвать администратора", "payload": f"guest:support:{apt_id}" if apt_id else "guest:support"}],
-            [{"type": "callback", "text": "❌ Выйти из ИИ-чата", "payload": "guest:cancel_ai"}],
-        ]
-        if answer:
-            bot.send_message(user_id=user_id, text=f"🤖 {answer}", buttons=ai_btns)
-        else:
-            bot.send_message(
-                user_id=user_id,
-                text="Не получилось быстро сформировать ответ — передайте вопрос администратору кнопкой ниже!",
-                buttons=ai_btns,
-            )
-        return
 
     # Вопрос гостя администратору (текст, фото или файл)
     if user_id in GUEST_SUPPORT_PENDING:

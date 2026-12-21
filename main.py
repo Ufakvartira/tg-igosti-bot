@@ -199,7 +199,7 @@ def save_bookings(bookings: Dict[str, Dict[str, Any]]) -> None:
 # Коллаж с 5 квартирами (кладётся рядом с main.py в репозиторий GitHub)
 COLLAGE_PATH = Path(__file__).resolve().parent / "apartments_collage_v3.png"
 
-# Кэш одобренных гостей (чтобы работала кнопка «Запросить ссылку на домофон/шлагбаум»)
+# Кэш одобренных гостей (чтобы работала кнопка «Запросить ссылку на шлагбаум»)
 APPROVED_GUESTS: Dict[int, Dict[str, Any]] = {}
 # Состояние загрузки видео администратором: {admin_user_id: apt_id}
 ADMIN_VIDEO_UPLOAD: Dict[int, str] = {}
@@ -275,13 +275,13 @@ def build_faq_text(topic: str, apt_id: str) -> str:
             return (
                 f"🅿️ Парковка и въезд — «{apt_title}» (Пархоменко, 156Ж)\n\n"
                 "• Въезд в ЖК — по 24-часовой ссылке от администратора: подъедьте к шлагбауму, перейдите по ссылке и нажмите на замочек.\n"
-                "• Если нужна свежая ссылка — нажмите «🔑 Запросить ссылку на домофон/шлагбаум».\n"
+                "• Если нужна свежая ссылка — нажмите «🔑 Запросить ссылку на шлагбаум».\n"
                 "• Ближе к дому установлены болларды (выдвижные столбы) — через них проезда нет. Паркуйтесь на любом свободном месте без ограничений и дойдите пешком до самого конца дома (последний подъезд)."
             )
         return (
             f"🅿️ Парковка и въезд — «{apt_title}» (Пархоменко, 156А)\n\n"
             "• Въезд в ЖК — по 24-часовой ссылке от администратора: подъедьте к шлагбауму, перейдите по ссылке и нажмите на замочек.\n"
-            "• Если нужна свежая ссылка — нажмите «🔑 Запросить ссылку на домофон/шлагбаум».\n"
+            "• Если нужна свежая ссылка — нажмите «🔑 Запросить ссылку на шлагбаум».\n"
             "• Парковка общественная — можно занимать любое свободное место, где нет ограничений."
         )
 
@@ -492,7 +492,7 @@ def build_guest_faq_rows(apt_id: str) -> List[List[Dict[str, str]]]:
         ],
         [
             {"type": "callback", "text": "📺 Техника и быт", "payload": f"faq:appliances:{apt_id}"},
-            {"type": "callback", "text": "🗑 Мусор", "payload": f"faq:trash:{apt_id}"},
+            {"type": "callback", "text": "🗑 Мусорные контейнеры", "payload": f"faq:trash:{apt_id}"},
         ],
         [
             {"type": "callback", "text": "➕ Доп. услуги", "payload": f"upsell_menu:{apt_id}"},
@@ -572,7 +572,7 @@ CHECKIN_INSTRUCTIONS: Dict[str, str] = {
         "🔑 Вход в студию: ПРАВАЯ дверь внутри квартиры.\n\n"
         "📶 Wi-Fi: логин vozduh | пароль 6y5t4r3e2w1q\n\n"
         "🚗 Шлагбаум: ссылка на открытие действует до 24 часов (подъезжаете к шлагбауму, переходите по ссылке и нажимаете на замочек). "
-        "Если понадобится свежая ссылка — нажмите кнопку «Запросить ссылку на домофон/шлагбаум» ниже, и я сразу пришлю новую!\n\n"
+        "Если понадобится свежая ссылка — нажмите кнопку «Запросить ссылку на шлагбаум» ниже, и я сразу пришлю новую!\n\n"
         "👍 У нас полностью дистанционный заезд — никого ждать с ключами не нужно!\n"
         "🛎️ Если захотите продлить проживание, напишите заранее, чтобы мы закрыли за вами даты.\n"
         "🛏️ Пожалуйста, напишите примерное время вашего выезда."
@@ -584,7 +584,7 @@ CHECKIN_INSTRUCTIONS: Dict[str, str] = {
         "🔑 Вход в студию: ЛЕВАЯ дверь внутри квартиры.\n\n"
         "📶 Wi-Fi: логин vozduh | пароль 6y5t4r3e2w1q\n\n"
         "🚗 Шлагбаум: ссылка на открытие действует до 24 часов (подъезжаете к шлагбауму, переходите по ссылке и нажимаете на замочек). "
-        "Если понадобится свежая ссылка — нажмите кнопку «Запросить ссылку на домофон/шлагбаум» ниже, и я сразу пришлю новую!\n\n"
+        "Если понадобится свежая ссылка — нажмите кнопку «Запросить ссылку на шлагбаум» ниже, и я сразу пришлю новую!\n\n"
         "👍 У нас полностью дистанционный заезд — никого ждать с ключами не нужно!\n"
         "🛎️ Если захотите продлить проживание, напишите заранее, чтобы мы закрыли за вами даты.\n"
         "🛏️ Пожалуйста, напишите примерное время вашего выезда."
@@ -671,6 +671,34 @@ class TTLockClient:
         if data.get("errcode"):
             raise RuntimeError(f"TTLock errcode={data.get('errcode')}: {data.get('errmsg')}")
         return data
+
+    def list_lock_records(
+        self,
+        lock_id: int,
+        start_ms: int,
+        end_ms: int,
+        page_no: int = 1,
+        page_size: int = 50,
+    ) -> List[Dict[str, Any]]:
+        token = self._get_token()
+        resp = requests.get(
+            f"{TTLOCK_API_BASE}/v3/lockRecord/list",
+            params={
+                "clientId": TTLOCK_CLIENT_ID,
+                "accessToken": token,
+                "lockId": lock_id,
+                "startDate": start_ms,
+                "endDate": end_ms,
+                "pageNo": page_no,
+                "pageSize": page_size,
+                "date": int(time.time() * 1000),
+            },
+            timeout=25,
+        )
+        data = resp.json()
+        if data.get("errcode"):
+            raise RuntimeError(f"TTLock lockRecord errcode={data.get('errcode')}: {data.get('errmsg')}")
+        return data.get("list") or []
 
 
 ttlock_client = TTLockClient()
@@ -1561,6 +1589,7 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                         f"Добро пожаловать в «{apt_info.get('title', '')}»! 🎉",
                     ]
                     lock_ids = get_apartment_lock_ids(apt_id)
+                    generated_code = ""
                     if lock_ids and ttlock_client.is_configured:
                         try:
                             code, start_lbl, end_lbl = generate_guest_passcode_for_locks(
@@ -1571,6 +1600,7 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                                 checkout_str=info.get("checkout_date", ""),
                                 apt_id=apt_id,
                             )
+                            generated_code = str(code).strip()
                             msg_lines.append(
                                 f"\n🔑 Ваш персональный код от двери: {code}#\n"
                                 f"(Обязательно нажмите решётку # в конце!)\n"
@@ -1591,11 +1621,16 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                             )
 
                     bookings = load_bookings()
+                    has_auto_welcome = bool(generated_code and lock_ids)
                     bookings[str(guest_id)] = {
                         **info,
                         "checked_out": False,
                         "reminded_morning": False,
                         "reminded_late": False,
+                        "ttlock_passcode": generated_code,
+                        "ttlock_lock_ids": lock_ids,
+                        "approved_ts": time.time(),
+                        "welcome_sent": not has_auto_welcome,
                         "approved_at": datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M"),
                     }
                     save_bookings(bookings)
@@ -1603,17 +1638,24 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                     instruction = CHECKIN_INSTRUCTIONS.get(apt_id, "")
                     if instruction:
                         msg_lines.append("\n" + instruction)
-                    msg_lines.append(
-                        "\n🔐 Когда освободите квартиру, пожалуйста, нажмите кнопку «✅ Я выехал» ниже — "
-                        "это сразу запустит проверку номера и ускорит возврат вашего залога!"
-                    )
 
                     buttons = []
                     if apt_id != "3":
-                        buttons.append([{"type": "callback", "text": "🔑 Запросить ссылку на домофон/шлагбаум", "payload": f"req_intercom:{apt_id}"}])
-                    buttons.append([{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}])
-                    buttons.extend(build_guest_faq_rows(apt_id))
-                    buttons.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:support:{apt_id}"}])
+                        buttons.append([{"type": "callback", "text": "🔑 Запросить ссылку на шлагбаум", "payload": f"req_intercom:{apt_id}"}])
+                    if has_auto_welcome:
+                        msg_lines.append(
+                            "\n✨ Как только вы откроете входную дверь своим кодом, я сразу пришлю "
+                            "приветствие и все полезные кнопки (Wi-Fi, парковка, техника, продукты, афиша и т. д.)."
+                        )
+                        buttons.append([{"type": "callback", "text": "✅ Я уже в квартире", "payload": f"guest:entered:{apt_id}"}])
+                    else:
+                        msg_lines.append(
+                            "\n🔐 Когда освободите квартиру, пожалуйста, нажмите кнопку «✅ Я выехал» ниже — "
+                            "это сразу запустит проверку номера и ускорит возврат вашего залога!"
+                        )
+                        buttons.append([{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}])
+                        buttons.extend(build_guest_faq_rows(apt_id))
+                        buttons.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:support:{apt_id}"}])
                     bot.send_message(user_id=guest_id, text="\n".join(msg_lines), buttons=buttons)
 
                     saved_videos = load_apartment_videos().get(apt_id, [])
@@ -1895,6 +1937,16 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
             nav_rows = build_guest_faq_rows(apt_id)
             nav_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:support:{apt_id}"}])
             bot.send_message(user_id=user_id, text=build_nearby_text(apt_id), buttons=nav_rows)
+        elif payload.startswith("guest:entered:"):
+            bookings = load_bookings()
+            rec = bookings.get(str(user_id)) or APPROVED_GUESTS.get(user_id) or {}
+            apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
+            apt_id = apt_id or rec.get("apt_id", "")
+            send_guest_welcome_menu(bot, user_id, apt_id, rec)
+            if str(user_id) in bookings and not bookings[str(user_id)].get("welcome_sent"):
+                bookings[str(user_id)]["welcome_sent"] = True
+                bookings[str(user_id)]["welcome_sent_at"] = datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M")
+                save_bookings(bookings)
         elif payload.startswith("groceries:view:"):
             info = APPROVED_GUESTS.get(user_id) or load_bookings().get(str(user_id)) or {}
             apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
@@ -2778,6 +2830,94 @@ def checkout_reminder_loop(bot: TelegramBotClient) -> None:
             logger.warning("Ошибка в checkout_reminder_loop: %s", exc)
 
 
+def send_guest_welcome_menu(bot: TelegramBotClient, guest_id: int, apt_id: str, info: Dict[str, Any]) -> None:
+    """Отправляет приветственное сообщение и основное меню кнопок после входа гостя в квартиру."""
+    apt_title = APARTMENTS.get(apt_id, {}).get("title", "квартиру")
+    _, co_t = get_apt_times(apt_id)
+    greeting = extract_greeting_name(info.get("full_name", ""))
+    name_part = f", {greeting}" if greeting else ""
+    welcome_text = (
+        f"🏠 Добро пожаловать в «{apt_title}»{name_part}!\n"
+        "Рады, что вы успешно заселились — располагайтесь и отдыхайте! ✨\n\n"
+        "Ниже собрали всё полезное на время проживания: Wi-Fi, парковка, техника, "
+        "мусорные контейнеры, продукты, доп. услуги, афиша, места рядом и связь с администратором.\n\n"
+        f"Когда освободите квартиру, пожалуйста, нажмите «✅ Я выехал» (выезд до {co_t})."
+    )
+    buttons: List[List[Dict[str, str]]] = []
+    buttons.extend(build_guest_faq_rows(apt_id))
+    buttons.append([{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}])
+    buttons.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:support:{apt_id}"}])
+    bot.send_message(user_id=guest_id, text=welcome_text, buttons=buttons)
+
+
+def ttlock_unlock_watcher_loop(bot: TelegramBotClient) -> None:
+    """Раз в 40 сек проверяет журнал открытий TTLock и шлёт приветствие + меню после входа по коду."""
+    while True:
+        time.sleep(40)
+        if not ttlock_client.is_configured:
+            continue
+        try:
+            bookings = load_bookings()
+            now_ms = int(time.time() * 1000)
+            changed = False
+            for guest_id_str, rec in list(bookings.items()):
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("welcome_sent") or rec.get("checked_out"):
+                    continue
+                passcode = str(rec.get("ttlock_passcode") or "").strip()
+                lock_ids = rec.get("ttlock_lock_ids") or []
+                if not passcode or not lock_ids:
+                    continue
+                approved_ts = float(rec.get("approved_ts") or 0)
+                if not approved_ts:
+                    continue
+                # Проверяем только бронирования за последние 7 дней
+                if time.time() - approved_ts > 7 * 24 * 3600:
+                    continue
+                # Берём последний замок в списке — это входная дверь в саму квартиру (а не подъезд/домофон)
+                apt_door_lock_id = int(lock_ids[-1])
+                start_ms = int((approved_ts - 300) * 1000)
+                try:
+                    records = ttlock_client.list_lock_records(apt_door_lock_id, start_ms=start_ms, end_ms=now_ms, page_size=50)
+                except Exception as exc:
+                    logger.warning("TTLock lockRecord ошибка (lock_id=%s): %s", apt_door_lock_id, exc)
+                    continue
+                matched = False
+                for r in records:
+                    if not isinstance(r, dict):
+                        continue
+                    r_pwd = str(r.get("keyboardPwd") or "").strip()
+                    r_type = r.get("recordType")
+                    r_ok = r.get("success", 1)
+                    if r_pwd == passcode and r_type == 4 and r_ok == 1:
+                        matched = True
+                        break
+                if matched:
+                    guest_id = int(guest_id_str)
+                    apt_id = str(rec.get("apt_id") or "")
+                    try:
+                        send_guest_welcome_menu(bot, guest_id, apt_id, rec)
+                        rec["welcome_sent"] = True
+                        rec["welcome_sent_at"] = datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M")
+                        changed = True
+                        apt_title = APARTMENTS.get(apt_id, {}).get("title", apt_id)
+                        notify_txt = (
+                            f"🔑 Гость {rec.get('full_name', '')} открыл дверь кодом в «{apt_title}» — "
+                            "отправил приветственное сообщение и основное меню."
+                        )
+                        logger.info(notify_txt)
+                        if ADMIN_USER_ID:
+                            bot.send_message(user_id=ADMIN_USER_ID, text=notify_txt)
+                        notify_admin_max(notify_txt)
+                    except Exception as exc:
+                        logger.warning("Не удалось отправить приветствие гостю %s: %s", guest_id, exc)
+            if changed:
+                save_bookings(bookings)
+        except Exception as exc:
+            logger.warning("Ошибка в цикле отслеживания TTLock: %s", exc)
+
+
 def main() -> None:
     if not BOT_TOKEN or BOT_TOKEN.startswith("ВСТАВЬТЕ_"):
         raise SystemExit("Укажите токен Telegram-бота в переменной BOT_TOKEN или TG_BOT_TOKEN.")
@@ -2785,6 +2925,7 @@ def main() -> None:
     bot = TelegramBotClient(BOT_TOKEN)
     offset: Optional[int] = None
     threading.Thread(target=checkout_reminder_loop, args=(bot,), daemon=True).start()
+    threading.Thread(target=ttlock_unlock_watcher_loop, args=(bot,), daemon=True).start()
     logger.info("Telegram-бот «Гид гостя» запущен (Long Polling + напоминания + отзывы)...")
     logger.info(
         "MAX дублирование: %s (admin_id=%s, api=%s)",

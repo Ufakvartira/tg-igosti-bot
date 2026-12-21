@@ -54,88 +54,6 @@ ADMIN_USER_ID = os.getenv("TG_ADMIN_USER_ID") or os.getenv("ADMIN_USER_ID") or "
 MAX_NOTIFY_TOKEN = os.getenv("MAX_BOT_TOKEN", "").strip()
 MAX_ADMIN_USER_ID = os.getenv("MAX_ADMIN_USER_ID", "102548514").strip()
 MAX_API_BASE = os.getenv("MAX_API_BASE", "https://platform-api2.max.ru").rstrip("/")
-# ИИ-консультант и живая афиша Уфы (Google Gemini API)
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip()
-GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash").strip()
-
-
-def call_gemini(prompt: str, system_instruction: str = "", use_search: bool = False, timeout: int = 25) -> str:
-    """Вызывает Google Gemini API с автоповтором и резервной моделью при сбоях/перегрузке."""
-    if not GEMINI_API_KEY:
-        logger.warning("Gemini API пропущен: GEMINI_API_KEY не задан.")
-        return ""
-
-    payload: Dict[str, Any] = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-    }
-    if system_instruction:
-        payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
-    if use_search:
-        payload["tools"] = [{"google_search": {}}]
-
-    models_to_try = [GEMINI_MODEL]
-    if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
-        models_to_try.append(GEMINI_FALLBACK_MODEL)
-
-    retry_statuses = {429, 500, 502, 503, 504}
-    for model_name in models_to_try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-        for attempt in range(2):
-            try:
-                resp = requests.post(
-                    url,
-                    headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
-                    json=payload,
-                    timeout=timeout,
-                )
-                if not (200 <= resp.status_code < 300):
-                    logger.warning(
-                        "Gemini API (%s, попытка %s) HTTP %s: %s",
-                        model_name, attempt + 1, resp.status_code, resp.text[:300],
-                    )
-                    if resp.status_code in retry_statuses and attempt == 0:
-                        time.sleep(1.5)
-                        continue
-                    break
-
-                data = resp.json()
-                cands = data.get("candidates") or []
-                if not cands:
-                    logger.warning(
-                        "Gemini API (%s) вернул пустой candidates: promptFeedback=%s",
-                        model_name, data.get("promptFeedback"),
-                    )
-                    break
-
-                cand0 = cands[0]
-                parts = (cand0.get("content") or {}).get("parts") or []
-                text_chunks = [
-                    p.get("text", "")
-                    for p in parts
-                    if isinstance(p, dict) and p.get("text") and not p.get("thought")
-                ]
-                out = "\n".join(text_chunks).strip().replace("**", "")
-                if out:
-                    return out
-
-                logger.warning(
-                    "Gemini API (%s) вернул пустой текст (finishReason=%s, parts=%s)",
-                    model_name, cand0.get("finishReason"), len(parts),
-                )
-                if attempt == 0:
-                    time.sleep(1.0)
-                    continue
-                break
-            except Exception as exc:
-                logger.warning("Ошибка обращения к Gemini API (%s, попытка %s): %s", model_name, attempt + 1, exc)
-                if attempt == 0:
-                    time.sleep(1.5)
-                    continue
-                break
-    return ""
-
-
 def notify_admin_max(text: str) -> None:
     """Дублирует уведомление администратору в MAX в фоне (не блокирует Telegram)."""
     if not MAX_NOTIFY_TOKEN:
@@ -256,7 +174,6 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 VIDEOS_DB_PATH = DATA_DIR / "tg_videos.json"
 TRASH_VIDEOS_DB_PATH = DATA_DIR / "tg_trash_videos.json"
 AFISHA_DB_PATH = DATA_DIR / "tg_afisha.json"
-AFISHA_CACHE_PATH = DATA_DIR / "tg_afisha_cache.json"
 SIGHTS_DB_PATH = DATA_DIR / "tg_sights.json"
 BOOKINGS_DB_PATH = DATA_DIR / "tg_bookings.json"
 # ID горничной в MAX (укажите в Bothost -> Переменные окружения -> CLEANER_USER_ID)
@@ -438,6 +355,8 @@ DEFAULT_UFA_AFISHA = (
     "• «Малина» (ул. Герцена, 53А) — парные, бассейн, бильярд (800–2 600 ₽/час).\n"
     "• «Свояк» (ул. Энтузиастов, 3) — 5 залов, крытый бассейн, бильярд (1 000–1 800 ₽/час).\n"
     "• За городом: «Берлога» (Кармаскалинский р-н), «Два Озера» (Нагаево), «Близкий круг» (Чесноковка).\n\n"
+    "🎟 Все концерты, кино, театры и билеты на ваши даты:\n"
+    "https://afisha.yandex.ru/ufa\n\n"
     "Если нужна рекомендация под ваш вкус или время — нажмите «💬 Задать вопрос администратору»!"
 )
 
@@ -450,109 +369,6 @@ UPSELL_SERVICES: Dict[str, str] = {
     "dental": "🪥 Зубной набор — 50 ₽",
 }
 
-
-
-def build_apartment_ai_system_prompt(apt_id: str) -> str:
-    apt = APARTMENTS.get(apt_id, {})
-    if apt_id and apt:
-        ci_t, co_t = get_apt_times(apt_id)
-        upsell_list = "\n".join(f"- {v}" for v in UPSELL_SERVICES.values())
-        return (
-            "Ты — вежливый ИИ-помощник сервиса посуточной аренды iГости (г. Уфа). "
-            "Отвечай коротко (2–5 предложений), дружелюбно, простым текстом без markdown-разметки, "
-            "на языке вопроса гостя. Не выдумывай факты, пароли, коды, адреса или цены.\n\n"
-            f"Квартира гостя: {apt.get('title', '')} ({apt.get('address', '')})\n"
-            f"Время заезда: с {ci_t}, выезд: до {co_t}.\n\n"
-            f"{build_faq_text('wifi', apt_id)}\n\n"
-            f"{build_faq_text('parking', apt_id)}\n\n"
-            f"{build_faq_text('appliances', apt_id)}\n\n"
-            f"{build_faq_text('trash', apt_id)}\n\n"
-            f"{build_nearby_text(apt_id)}\n\n"
-            f"{build_groceries_text(apt_id)}\n\n"
-            "Дополнительные услуги:\n"
-            f"{upsell_list}\n"
-            "(Детской кроватки и дополнительного спального места нет; трансфера нет.)\n\n"
-            f"Прямой контакт администратора Владимира: {LANDLORD['phone']}, сайт: http://igosti.ru.\n"
-            "Правило: если вопроса нет в этих данных или нужно подтверждение/решение человека "
-            "(ранний заезд, продление, возврат залога, бойлер, поломка, новая ссылка на шлагбаум), "
-            "вежливо скажи нажать кнопку «💬 Задать вопрос администратору» или позвонить по номеру выше. "
-            "Не запрашивай паспортные данные или номера карт."
-        )
-    upsell_list = "\n".join(f"- {v}" for v in UPSELL_SERVICES.values())
-    return (
-        "Ты — вежливый ИИ-помощник сервиса посуточной аренды iГости (г. Уфа). "
-        "У нас 5 квартир: Жквартира и Жстудия (Пархоменко, 156Ж, заезд 14:00 / выезд 12:00), "
-        "Grand&Grand (б-р Ибрагимова, 90/2, заезд 14:00 / выезд 12:00), "
-        "Черника и Оливка (Пархоменко, 156А, заезд 15:00 / выезд 13:00). "
-        "Отвечай коротко, без markdown-разметки, на языке гостя. Не выдумывай коды и пароли от Wi-Fi — "
-        "они выдаются после оформления договора.\n"
-        f"Доп. услуги:\n{upsell_list}\n"
-        f"Контакт администратора: {LANDLORD['phone']} (Владимир), сайт http://igosti.ru."
-    )
-
-
-def get_live_afisha_for_guest(guest_info: Dict[str, Any]) -> str:
-    """Возвращает ручную афишу (/setafisha), либо живую подборку от Gemini с датой заезда до конца месяца."""
-    if AFISHA_DB_PATH.exists():
-        try:
-            data = json.loads(AFISHA_DB_PATH.read_text(encoding="utf-8"))
-            txt = (data.get("text") or "").strip() if isinstance(data, dict) else ""
-            if txt:
-                return txt
-        except Exception:
-            pass
-
-    if not GEMINI_API_KEY:
-        return DEFAULT_UFA_AFISHA
-
-    now_ufa = datetime.now(UFA_TZ)
-    start_dt = now_ufa
-    ci_str = guest_info.get("checkin_date", "")
-    if ci_str:
-        parsed = parse_date(ci_str)
-        if parsed and parsed.date() > now_ufa.date():
-            start_dt = parsed.replace(tzinfo=UFA_TZ)
-    last_day = calendar.monthrange(start_dt.year, start_dt.month)[1]
-    end_dt = start_dt.replace(day=last_day)
-    start_lbl = start_dt.strftime("%d.%m.%Y")
-    end_lbl = end_dt.strftime("%d.%m.%Y")
-    cache_key = f"{start_lbl}_{end_lbl}"
-
-    cache: Dict[str, Any] = {}
-    if AFISHA_CACHE_PATH.exists():
-        try:
-            cache = json.loads(AFISHA_CACHE_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            cache = {}
-    cached_item = cache.get(cache_key)
-    if isinstance(cached_item, dict):
-        if time.time() - float(cached_item.get("ts", 0)) < 24 * 3600 and cached_item.get("text"):
-            return str(cached_item["text"])
-
-    prompt = (
-        f"Составь короткую, полезную и актуальную афишу г. Уфа на период с {start_lbl} по {end_lbl} "
-        "для гостей, которые приехали в город. Раздели на 4 коротких блока с эмодзи: "
-        "🎬 Кино (премьеры в прокате), 🎤 Концерты и стендап, 🎭 Театр и шоу, 🎈 Куда сходить с детьми / активный отдых. "
-        "По 2–3 реальных пункта в каждом блоке с датами/местом проведения. "
-        "ВАЖНО: НЕ упоминай Яндекс Афишу, НЕ вставляй ссылки на сайты и НЕ используй звёздочки для жирного текста. "
-        "Пиши кратко и чисто (до 1800 символов)."
-    )
-    live_text = call_gemini(prompt, use_search=True, timeout=35)
-    if live_text:
-        header = f"🎭 Афиша Уфы ({start_lbl} — {end_lbl})\n\n"
-        baths_note = (
-            "\n\n🧖 Рядом с квартирами: «Уфимские бани» — б-р Ибрагимова, 88 "
-            "(ТЦ «Три кита», 2 эт., парная, купель, джакузи)."
-        )
-        full_text = header + live_text[:3100] + baths_note
-        cache[cache_key] = {"ts": time.time(), "text": full_text}
-        try:
-            AFISHA_CACHE_PATH.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            pass
-        return full_text
-    logger.warning("Живая афиша Gemini не получена (%s) — отправляю резервную подборку.", cache_key)
-    return DEFAULT_UFA_AFISHA
 
 
 def load_afisha_text() -> str:
@@ -630,6 +446,11 @@ def build_nearby_text(apt_id: str) -> str:
     return (
         f"🍽 Где поесть и что рядом — «{apt_title}»\n\n"
         f"{cafe_block}\n\n"
+        "✨ Необычные и видовые рестораны Уфы:\n"
+        "• «Вид сверху» — ул. 50 лет СССР, 34, 25 этаж (БЦ «Статус»). Панорамный ресторан и спортбар с видом на город с высоты ~100 м.\n"
+        "• «Pan Asia HoGo» (Хого) — ул. Октябрьской Революции, 3 (ежедневно 12:00–00:00). Первый в Уфе ресторан с конвейерным столом — готовите блюда прямо в своём котелке.\n"
+        "• «Sky Lounge» — ул. Цюрупы, 7, 8 этаж (крыша отеля Sheratonplaza). Панорамный вид на центр и Забелье, коктейли.\n"
+        "• «Высота 22» — ул. Менделеева, 160/9. Панорамный ресторанный комплекс на высоте.\n\n"
         "🛒 Продукты и покупки (всё рядом — ТЦ «ЯЙ», ул. Пархоменко, 156):\n"
         "• Гипермаркет «Лента» — 1 этаж, ежедневно 08:00–23:00.\n"
         "• Банкоматы на 1 этаже: Т-Банк, Сбербанк, Уралсиб, Газпромбанк.\n"
@@ -683,6 +504,10 @@ def build_guest_faq_rows(apt_id: str) -> List[List[Dict[str, str]]]:
         ],
         [
             {"type": "callback", "text": "🛒 Продукты", "payload": f"groceries:view:{apt_id}"},
+        ],
+        [
+            {"text": "⛸ Покататься на коньках", "url": "https://2gis.ru/ufa/search/%D0%9A%D0%B0%D1%82%D0%BA%D0%B8%20%D1%81%20%D0%BF%D1%80%D0%BE%D0%BA%D0%B0%D1%82%D0%BE%D0%BC%20%D0%BA%D0%BE%D0%BD%D1%8C%D0%BA%D0%BE%D0%B2"},
+            {"text": "🎄 Новогодняя ёлка в Уфе", "url": "https://2gis.ru/ufa/search/%D0%BD%D0%BE%D0%B2%D0%BE%D0%B3%D0%BE%D0%B4%D0%BD%D1%8F%D1%8F%20%D1%91%D0%BB%D0%BA%D0%B0?m=55.958761%2C54.735922%2F10.85"},
         ],
     ]
 
@@ -2081,11 +1906,10 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
             info = APPROVED_GUESTS.get(user_id) or load_bookings().get(str(user_id)) or {}
             apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
             apt_id = apt_id or info.get("apt_id", "")
-            nav_rows = build_guest_faq_rows(apt_id)
+            nav_rows = [[{"text": "🎟 Открыть Яндекс Афишу Уфы", "url": "https://afisha.yandex.ru/ufa"}]]
+            nav_rows.extend(build_guest_faq_rows(apt_id))
             nav_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:support:{apt_id}"}])
-            if GEMINI_API_KEY and not AFISHA_DB_PATH.exists():
-                bot.send_message(user_id=user_id, text="⏳ Подбираю свежую афишу Уфы под ваши даты...")
-            bot.send_message(user_id=user_id, text=get_live_afisha_for_guest(info), buttons=nav_rows)
+            bot.send_message(user_id=user_id, text=load_afisha_text(), buttons=nav_rows)
         elif payload.startswith("faq:"):
             parts = payload.split(":")
             topic = parts[1] if len(parts) > 1 else ""
@@ -2967,11 +2791,6 @@ def main() -> None:
         f"включено (токен {len(MAX_NOTIFY_TOKEN)} симв.)" if MAX_NOTIFY_TOKEN else "выключено (нет MAX_BOT_TOKEN)",
         MAX_ADMIN_USER_ID or "—",
         MAX_API_BASE,
-    )
-    logger.info(
-        "Gemini ИИ: %s (модель=%s)",
-        f"включён (ключ {len(GEMINI_API_KEY)} симв.)" if GEMINI_API_KEY else "выключен (нет GEMINI_API_KEY)",
-        GEMINI_MODEL,
     )
 
     while True:

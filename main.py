@@ -1568,6 +1568,138 @@ def handle_contracts_command(bot: TelegramBotClient, user_id: int, raw_text: str
         logger.warning("Не удалось отправить ZIP-архив договоров в TG: %s", exc)
 
 
+
+def _find_coupon_fonts() -> Tuple[Optional[str], Optional[str]]:
+    candidates = [
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+        ("/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
+    ]
+    for reg, bold in candidates:
+        if os.path.exists(reg):
+            return reg, bold if os.path.exists(bold) else reg
+    # Проверяем локальную папку ./fonts (куда DejaVuSans мог скачаться для PDF)
+    fonts_dir = Path(__file__).resolve().parent / "fonts"
+    reg_local = fonts_dir / "DejaVuSans.ttf"
+    bold_local = fonts_dir / "DejaVuSans-Bold.ttf"
+    if reg_local.exists():
+        return str(reg_local), str(bold_local) if bold_local.exists() else str(reg_local)
+    return None, None
+
+
+def build_discount_coupon_png(guest_name: str, out_path: Path) -> Optional[Path]:
+    """Генерирует красивый именной купон PNG со скидкой 10% для гостя, поставившего 5 звёзд."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+
+        reg_path, bold_path = _find_coupon_fonts()
+        if not reg_path or not bold_path:
+            # Пробуем прогреть шрифт через уже существующую функцию PDF-шрифтов
+            try:
+                register_cyrillic_fonts()
+            except Exception:
+                pass
+            reg_path, bold_path = _find_coupon_fonts()
+        if not reg_path or not bold_path:
+            return None
+
+        W, H = 1200, 620
+        bg_color = (15, 23, 42)
+        img = Image.new("RGB", (W, H), bg_color)
+
+        card = Image.new("RGB", (W, H), (27, 42, 74))
+        cdraw = ImageDraw.Draw(card)
+        cdraw.ellipse([W - 430, -190, W + 90, 330], fill=(36, 54, 92))
+        cdraw.ellipse([-130, H - 250, 270, H + 130], fill=(34, 51, 84))
+
+        mask = Image.new("L", (W, H), 0)
+        mdraw = ImageDraw.Draw(mask)
+        mdraw.rounded_rectangle([24, 24, W - 24, H - 24], radius=32, fill=255)
+        img.paste(card, (0, 0), mask)
+
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle([24, 24, W - 24, H - 24], radius=32, outline="#F59E0B", width=4)
+
+        f_badge = ImageFont.truetype(bold_path, 20)
+        f_title_lg = ImageFont.truetype(bold_path, 48)
+        f_title_md = ImageFont.truetype(bold_path, 38)
+        f_sub = ImageFont.truetype(bold_path, 28)
+        f_body = ImageFont.truetype(reg_path, 24)
+        f_contact = ImageFont.truetype(reg_path, 21)
+        f_discount = ImageFont.truetype(bold_path, 96)
+        f_label = ImageFont.truetype(bold_path, 21)
+        f_code = ImageFont.truetype(bold_path, 26)
+        f_tiny = ImageFont.truetype(reg_path, 17)
+
+        inset, dash, gap = 44, 14, 10
+        x1, y1, x2, y2 = inset, inset, W - inset, H - inset
+        for x in range(x1 + 16, x2 - 16, dash + gap):
+            draw.line([(x, y1), (min(x + dash, x2 - 16), y1)], fill="#D97706", width=2)
+            draw.line([(x, y2), (min(x + dash, x2 - 16), y2)], fill="#D97706", width=2)
+        for y in range(y1 + 16, y2 - 16, dash + gap):
+            draw.line([(x1, y), (x1, min(y + dash, y2 - 16))], fill="#D97706", width=2)
+            draw.line([(x2, y), (x2, min(y + dash, y2 - 16))], fill="#D97706", width=2)
+
+        split_x = 815
+        for y in range(inset + 24, H - inset - 24, 16):
+            draw.line([(split_x, y), (split_x, min(y + 9, H - inset - 24))], fill="#94A3B8", width=2)
+        for nx, ny, nr in [(split_x, 24, 22), (split_x, H - 24, 22)]:
+            draw.ellipse([nx - nr, ny - nr, nx + nr, ny + nr], fill=bg_color, outline="#F59E0B", width=3)
+
+        lx = 86
+        badge_text = "★  iГОСТИ · УФА · ПРЯМОЕ БРОНИРОВАНИЕ  ★"
+        bb = draw.textbbox((0, 0), badge_text, font=f_badge)
+        bw = bb[2] - bb[0]
+        draw.rounded_rectangle([lx, 84, lx + bw + 38, 128], radius=22, fill="#B45309")
+        draw.text((lx + 19, 94), badge_text, font=f_badge, fill="#FEF3C7")
+
+        name = (guest_name or "").strip()
+        headline = f"{name}, вы лучший гость!" if name else "Вы наш лучший гость!"
+        tb = draw.textbbox((0, 0), headline, font=f_title_lg)
+        t_font = f_title_lg if (tb[2] - tb[0]) <= (split_x - lx - 40) else f_title_md
+        draw.text((lx, 170), headline, font=t_font, fill="#FFFFFF")
+
+        draw.text((lx, 246), "Спасибо за высокую оценку 5/5!", font=f_sub, fill="#FBBF24")
+        draw.text((lx, 312), "Дарим вам купон на скидку 10% на следующую", font=f_body, fill="#E2E8F0")
+        draw.text((lx, 346), "прямую бронь любой квартиры сети iГости.", font=f_body, fill="#E2E8F0")
+
+        draw.line([(lx, 446), (split_x - 42, 446)], fill="#334155", width=2)
+        site_pill = "Прямая бронь: igosti.ru"
+        spb = draw.textbbox((0, 0), site_pill, font=f_badge)
+        spw = spb[2] - spb[0]
+        draw.rounded_rectangle([lx, 466, lx + spw + 36, 514], radius=14, fill="#F59E0B")
+        draw.text((lx + 18, 477), site_pill, font=f_badge, fill="#0F172A")
+        draw.text((lx + spw + 56, 478), "8 (927) 337-94-36  ·  Владимир", font=f_contact, fill="#E2E8F0")
+
+        rx_center = (split_x + W - 44) // 2
+        lbl_top = "КУПОН НА СКИДКУ"
+        lb = draw.textbbox((0, 0), lbl_top, font=f_label)
+        draw.text((rx_center - (lb[2] - lb[0]) // 2, 165), lbl_top, font=f_label, fill="#FDE68A")
+
+        disc = "-10%"
+        db = draw.textbbox((0, 0), disc, font=f_discount)
+        draw.text((rx_center - (db[2] - db[0]) // 2, 220), disc, font=f_discount, fill="#F59E0B")
+
+        sub_r = "НА СЛЕДУЮЩУЮ БРОНЬ"
+        sb = draw.textbbox((0, 0), sub_r, font=f_tiny)
+        draw.text((rx_center - (sb[2] - sb[0]) // 2, 355), sub_r, font=f_tiny, fill="#E2E8F0")
+
+        note = "Покажите при бронировании"
+        nb = draw.textbbox((0, 0), note, font=f_tiny)
+        draw.text((rx_center - (nb[2] - nb[0]) // 2, 405), note, font=f_tiny, fill="#94A3B8")
+
+        stars = "★ ★ ★ ★ ★"
+        stb = draw.textbbox((0, 0), stars, font=f_sub)
+        draw.text((rx_center - (stb[2] - stb[0]) // 2, 460), stars, font=f_sub, fill="#FBBF24")
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        img.save(out_path, format="PNG")
+        return out_path
+    except Exception as exc:
+        logger.warning("Не удалось сгенерировать купон 10%%: %s", exc)
+        return None
+
+
 def finalize_contract(bot: TelegramBotClient, user_id: int, session: Dict[str, Any]) -> None:
     apt = APARTMENTS[session["apt_id"]]
     safe_name = re.sub(r"[^0-9A-Za-zА-Яа-яЁё_-]+", "_", session["full_name"]).strip("_")
@@ -1875,6 +2007,22 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 GUEST_FEEDBACK_PENDING.pop(user_id, None)
                 src_name = rec.get("booking_source", "")
                 src_hint = f"в сервисе «{src_name}»" if src_name and src_name not in {"Напрямую", "Другой сервис"} else "в сервисе по бронированию"
+                greeting = extract_greeting_name(rec.get("full_name", ""))
+                coupon_caption = (
+                    (f"{greeting}, Вы лучший гость! " if greeting else "Вы наш лучший гость! ")
+                    + "Спасибо за высокую оценку — дарим вам купон на следующую прямую бронь со скидкой 10% 🎁\n"
+                    + "Забронировать напрямую со скидкой 10%: 👉 http://igosti.ru\nИли по телефону: 89273379436 (Владимир)."
+                )
+                coupon_path = OUTPUT_DIR / f"coupon_{user_id}.png"
+                built_coupon = build_discount_coupon_png(greeting, coupon_path)
+                if built_coupon:
+                    try:
+                        bot.send_photo(user_id=user_id, photo=built_coupon, caption=coupon_caption)
+                    except Exception as exc:
+                        logger.warning("Не удалось отправить картинку купона в TG: %s", exc)
+                        bot.send_message(user_id=user_id, text=coupon_caption)
+                else:
+                    bot.send_message(user_id=user_id, text=coupon_caption)
                 bot.send_message(
                     user_id=user_id,
                     text=(
@@ -1894,7 +2042,7 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                     f"• Гость: {rec.get('full_name', f'user_id={user_id}')}\n"
                     f"• Телефон: {rec.get('phone', '—')}\n"
                     f"• Сервис: {src_name or '—'}\n"
-                    "Отправлена просьба оставить отзыв (сервис / Яндекс Карты) и контакты для прямой брони."
+                    "Отправлены купон 10%, просьба оставить отзыв и контакты для прямой брони."
                 )
                 if ADMIN_USER_ID.isdigit():
                     bot.send_message(user_id=int(ADMIN_USER_ID), text=review5_text)

@@ -32,7 +32,7 @@ import zipfile
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 import urllib3
@@ -947,8 +947,8 @@ def build_contract_pdf(data: Dict[str, Any], out_path: Path, signed: bool = Fals
         [
             Paragraph("Заезд / Выезд:", table_label),
             Paragraph(
-                f"Заезд: {data['checkin_date']} с {get_apt_times(apt_id)[0]} &nbsp;|&nbsp; "
-                f"Выезд: {data['checkout_date']} до {get_apt_times(apt_id)[1]}",
+                f"Заезд: {data['checkin_date']} с {get_apt_times(data.get('apt_id', ''))[0]} &nbsp;|&nbsp; "
+                f"Выезд: {data['checkout_date']} до {get_apt_times(data.get('apt_id', ''))[1]}",
                 table_val,
             ),
         ],
@@ -986,8 +986,8 @@ def build_contract_pdf(data: Dict[str, Any], out_path: Path, signed: bool = Fals
                 f"1.1. Наймодатель предоставляет Нанимателю за плату во временное владение и пользование "
                 f"для временного проживания жилое помещение, расположенное по адресу: {apt['address']} "
                 f"(далее — «Квартира»), а Наниматель обязуется своевременно вносить плату и соблюдать условия договора.",
-                f"1.2. Срок найма: с {data['checkin_date']} (время заезда с {get_apt_times(apt_id)[0]}) "
-                f"по {data['checkout_date']} (расчётный час выезда до {get_apt_times(apt_id)[1]}).",
+                f"1.2. Срок найма: с {data['checkin_date']} (время заезда с {get_apt_times(data.get('apt_id', ''))[0]}) "
+                f"по {data['checkout_date']} (расчётный час выезда до {get_apt_times(data.get('apt_id', ''))[1]}).",
                 "1.3. Ранний заезд и поздний выезд согласовываются с Наймодателем заранее при наличии возможности.",
             ],
         ),

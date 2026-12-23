@@ -28,6 +28,7 @@ import os
 import random
 import re
 import time
+import zipfile
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -171,6 +172,10 @@ BOTHELP_GUIDE_URLS: Dict[str, str] = {
 # Постоянный каталог данных на Bothost (/app/data) или локальная папка ./data
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data" if Path("/app/data").exists() else "./data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+CONTRACTS_DIR = DATA_DIR / "contracts"
+CONTRACTS_DIR.mkdir(parents=True, exist_ok=True)
+GUESTS_XLSX_PATH = DATA_DIR / "guests.xlsx"
+GUESTS_CSV_PATH = DATA_DIR / "guests.csv"
 VIDEOS_DB_PATH = DATA_DIR / "tg_videos.json"
 TRASH_VIDEOS_DB_PATH = DATA_DIR / "tg_trash_videos.json"
 AFISHA_DB_PATH = DATA_DIR / "tg_afisha.json"
@@ -451,6 +456,12 @@ def build_nearby_text(apt_id: str) -> str:
         "• «Pan Asia HoGo» (Хого) — ул. Октябрьской Революции, 3 (ежедневно 12:00–00:00). Первый в Уфе ресторан с конвейерным столом — готовите блюда прямо в своём котелке.\n"
         "• «Sky Lounge» — ул. Цюрупы, 7, 8 этаж (крыша отеля Sheratonplaza). Панорамный вид на центр и Забелье, коктейли.\n"
         "• «Высота 22» — ул. Менделеева, 160/9. Панорамный ресторанный комплекс на высоте.\n\n"
+        "🥘 Башкирская национальная кухня:\n"
+        "• «Дуслык» — ул. Крупской, 9 (совсем рядом!). Бешбармак, тукмас, кыстыбый, блюда из конины и утки, башкирский чай. Вс–чт 12:00–00:00, пт–сб 12:00–01:00.\n"
+        "• «Азык-Тулек» — ул. Карла Маркса, 3Б (ежедневно 12:00–00:00). Современная башкирская кухня из локальных продуктов, десерты с мёдом и национальные костюмы для фото.\n"
+        "• «Honey» (Хани) — ул. Октябрьской Революции, 78 (пн–сб 13:00–00:00). Современная подача традиционных блюд: бешбармак, зур бэлеш, кыстыбый, медовые десерты.\n"
+        "• «Kumpan Terra» — ул. 50-летия Октября, 20. Локальная башкирская кухня и этнический интерьер (абажуры в виде юрт, стойка в виде реки Агидель).\n"
+        "• «Aibat Hallyar» — ул. Свердлова, 100 (круглосуточно). Популярный башкирский стритфуд: кыстыбый с разными начинками по домашним рецептам.\n\n"
         "🛒 Продукты и покупки (всё рядом — ТЦ «ЯЙ», ул. Пархоменко, 156):\n"
         "• Гипермаркет «Лента» — 1 этаж, ежедневно 08:00–23:00.\n"
         "• Банкоматы на 1 этаже: Т-Банк, Сбербанк, Уралсиб, Газпромбанк.\n"
@@ -1433,6 +1444,130 @@ def show_edit_menu(bot: TelegramBotClient, user_id: int) -> None:
     bot.send_message(user_id=user_id, text="Какое поле вы хотите изменить?", buttons=buttons)
 
 
+
+def get_signed_contract_path(session: Dict[str, Any]) -> Path:
+    """Возвращает путь в постоянной папке /app/data/contracts/ГГГГ-ММ/ с понятным именем файла."""
+    now = datetime.now(UFA_TZ)
+    month_dir = CONTRACTS_DIR / now.strftime("%Y-%m")
+    month_dir.mkdir(parents=True, exist_ok=True)
+    apt_title = APARTMENTS.get(session.get("apt_id", ""), {}).get("title", f"kv{session.get('apt_id', '')}")
+    safe_apt = re.sub(r"[^0-9A-Za-zА-Яа-яЁё_-]+", "_", apt_title).strip("_")[:24] or "kv"
+    surname = (session.get("full_name") or "guest").strip().split()[0]
+    safe_surname = re.sub(r"[^0-9A-Za-zА-Яа-яЁё_-]+", "_", surname).strip("_")[:30] or "guest"
+    date_prefix = now.strftime("%Y-%m-%d")
+    candidate = month_dir / f"{date_prefix}_{safe_apt}_{safe_surname}.pdf"
+    idx = 2
+    while candidate.exists():
+        candidate = month_dir / f"{date_prefix}_{safe_apt}_{safe_surname}_{idx}.pdf"
+        idx += 1
+    return candidate
+
+
+
+GUESTS_HEADERS = [
+    "Дата подписания",
+    "ФИО гостя",
+    "Дата заезда",
+    "Дата выезда",
+    "Стоимость (руб.)",
+    "Телефон",
+    "Электронка",
+    "Квартира",
+    "Сервис",
+]
+
+
+def append_guest_to_excel(session: Dict[str, Any], phone: str) -> None:
+    """Сохраняет подписавшего договор гостя в /app/data/guests.xlsx (без паспорта) или в резервный CSV."""
+    apt = APARTMENTS.get(session.get("apt_id", ""), {})
+    apt_title = apt.get("title", f"Кв. {session.get('apt_id', '')}")
+    row = [
+        str(session.get("signed_at", "")),
+        str(session.get("full_name", "")),
+        str(session.get("checkin_date", "")),
+        str(session.get("checkout_date", "")),
+        str(session.get("price", "")),
+        str(phone or ""),
+        str(session.get("email", "")),
+        str(apt_title),
+        str(session.get("booking_source", "")),
+    ]
+    try:
+        import openpyxl
+        from openpyxl.styles import Font, PatternFill, Alignment
+
+        if GUESTS_XLSX_PATH.exists():
+            wb = openpyxl.load_workbook(GUESTS_XLSX_PATH)
+            ws = wb.active
+        else:
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Гости"
+            ws.append(GUESTS_HEADERS)
+            header_fill = PatternFill(start_color="1B2A4A", end_color="1B2A4A", fill_type="solid")
+            header_font = Font(color="FFFFFF", bold=True)
+            widths = [20, 30, 14, 14, 16, 18, 26, 22, 18]
+            for col_idx, width in enumerate(widths, start=1):
+                cell = ws.cell(row=1, column=col_idx)
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+                ws.column_dimensions[openpyxl.utils.get_column_letter(col_idx)].width = width
+            ws.auto_filter.ref = f"A1:{openpyxl.utils.get_column_letter(len(GUESTS_HEADERS))}1"
+        ws.append(row)
+        wb.save(GUESTS_XLSX_PATH)
+    except Exception as exc:
+        logger.warning("openpyxl недоступен или ошибка записи Excel (%s) — пишу в CSV", exc)
+        import csv
+        write_header = not GUESTS_CSV_PATH.exists()
+        with open(GUESTS_CSV_PATH, "a", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f, delimiter=";")
+            if write_header:
+                writer.writerow(GUESTS_HEADERS)
+            writer.writerow(row)
+
+
+def handle_contracts_command(bot: TelegramBotClient, user_id: int, raw_text: str) -> None:
+    parts = raw_text.strip().split()
+    month_key = parts[1].strip() if len(parts) > 1 else datetime.now(UFA_TZ).strftime("%Y-%m")
+    if not re.fullmatch(r"\d{4}-\d{2}", month_key):
+        bot.send_message(user_id=user_id, text="Укажите месяц в формате ГГГГ-ММ, например: /contracts 2026-12")
+        return
+    month_dir = CONTRACTS_DIR / month_key
+    months = sorted([p.name for p in CONTRACTS_DIR.iterdir() if p.is_dir() and any(p.glob("*.pdf"))], reverse=True)
+    if not month_dir.exists():
+        avail = ", ".join(months[:12]) if months else "пока пусто"
+        bot.send_message(
+            user_id=user_id,
+            text=f"За {month_key} подписанных договоров нет.\nДоступные месяцы: {avail}\nПапка архива: {CONTRACTS_DIR}",
+        )
+        return
+    pdfs = sorted(month_dir.glob("*.pdf"))
+    if not pdfs:
+        bot.send_message(user_id=user_id, text=f"В папке {month_dir} пока нет PDF-договоров.")
+        return
+    lines = [f"📁 Подписанные договоры за {month_key} ({len(pdfs)} шт.):"]
+    for p in pdfs[-30:]:
+        lines.append(f"• {p.name} ({p.stat().st_size // 1024} КБ)")
+    if len(pdfs) > 30:
+        lines.append(f"…и ещё {len(pdfs) - 30} файл(ов).")
+    if months:
+        lines.append(f"\nВсе месяцы: {', '.join(months[:12])}")
+    bot.send_message(user_id=user_id, text="\n".join(lines))
+    zip_path = OUTPUT_DIR / f"dogovory_{month_key}.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for p in pdfs:
+            zf.write(p, arcname=p.name)
+    try:
+        bot.send_document(
+            user_id=user_id,
+            document=zip_path,
+            caption=f"Архив подписанных договоров за {month_key} ({len(pdfs)} шт.)",
+        )
+    except Exception as exc:
+        logger.warning("Не удалось отправить ZIP-архив договоров в TG: %s", exc)
+
+
 def finalize_contract(bot: TelegramBotClient, user_id: int, session: Dict[str, Any]) -> None:
     apt = APARTMENTS[session["apt_id"]]
     safe_name = re.sub(r"[^0-9A-Za-zА-Яа-яЁё_-]+", "_", session["full_name"]).strip("_")
@@ -1462,9 +1597,9 @@ def complete_signature(bot: TelegramBotClient, user_id: int, session: Dict[str, 
     apt = APARTMENTS[session["apt_id"]]
     session["phone"] = phone
     session["signed_at"] = datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M:%S")
-    safe_name = re.sub(r"[^0-9A-Za-zА-Яа-яЁё_-]+", "_", session["full_name"]).strip("_")
-    signed_pdf_path = OUTPUT_DIR / f"tg_dogovor_kv{session['apt_id']}_{safe_name}_signed_{int(time.time())}.pdf"
+    signed_pdf_path = get_signed_contract_path(session)
     build_contract_pdf(session, signed_pdf_path, signed=True)
+    append_guest_to_excel(session, phone)
 
     bot.send_document(
         user_id=user_id,
@@ -2460,10 +2595,24 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 "• /clearafisha — сбросить афишу к стандартному тексту\n"
                 "• /setsight — добавить фото достопримечательности Уфы с подписью (/done — завершить)\n"
                 "• /clearsights — очистить фото достопримечательностей\n"
+                "• /contracts [ГГГГ-ММ] — список и архив подписанных договоров\n"
+                "• /guests — скачать Excel-таблицу гостей (guests.xlsx)\n"
                 "• /done — завершить загрузку\n"
                 "• /myid — показать ваш Telegram user_id"
             ),
         )
+        return
+
+    if is_admin and text.lower() == "/guests":
+        target = GUESTS_XLSX_PATH if GUESTS_XLSX_PATH.exists() else GUESTS_CSV_PATH
+        if not target.exists():
+            bot.send_message(user_id=user_id, text="Таблица гостей пока пуста — появится после первого подписанного договора.")
+        else:
+            bot.send_document(user_id=user_id, document=target, caption="Таблица гостей (без паспорта)")
+        return
+
+    if is_admin and text.lower().startswith("/contracts"):
+        handle_contracts_command(bot, user_id, text)
         return
 
     if is_admin and text.lower() == "/videos":
@@ -2907,8 +3056,8 @@ def ttlock_unlock_watcher_loop(bot: TelegramBotClient) -> None:
                             "отправил приветственное сообщение и основное меню."
                         )
                         logger.info(notify_txt)
-                        if ADMIN_USER_ID:
-                            bot.send_message(user_id=ADMIN_USER_ID, text=notify_txt)
+                        if ADMIN_USER_ID.isdigit():
+                            bot.send_message(user_id=int(ADMIN_USER_ID), text=notify_txt)
                         notify_admin_max(notify_txt)
                     except Exception as exc:
                         logger.warning("Не удалось отправить приветствие гостю %s: %s", guest_id, exc)

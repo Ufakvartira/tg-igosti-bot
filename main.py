@@ -2081,6 +2081,83 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                         f"• Даты: {fb['dates']}"
                     ),
                 )
+        elif payload.startswith("admin:remind_checkout:"):
+            if not (ADMIN_USER_ID.isdigit() and str(user_id) == ADMIN_USER_ID):
+                return
+            parts = payload.split(":")
+            if len(parts) < 4 or not parts[2].isdigit():
+                return
+            target_guest_id = int(parts[2])
+            target_apt_id = parts[3]
+            bookings = load_bookings()
+            rec = bookings.get(str(target_guest_id)) or APPROVED_GUESTS.get(target_guest_id) or {}
+            apt_title = APARTMENTS.get(target_apt_id, {}).get("title", target_apt_id or "квартиры")
+            guest_name = rec.get("full_name", f"user_id={target_guest_id}")
+            if rec.get("checked_out"):
+                bot.send_message(
+                    user_id=user_id,
+                    text=f"ℹ️ Выезд гостя {guest_name} ({apt_title}) уже отмечен — повторное уведомление не отправлено.",
+                )
+                return
+            greeting = extract_greeting_name(rec.get("full_name", ""))
+            try:
+                bot.send_message(
+                    user_id=target_guest_id,
+                    text=(
+                        f"{greeting}, напоминаем о выезде из «{apt_title}».\n"
+                        "Если вы уже освободили квартиру, пожалуйста, нажмите кнопку «✅ Я выехал» ниже — "
+                        "это сразу запустит проверку номера и возврат вашего залога!"
+                    ),
+                    buttons=[
+                        [{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{target_apt_id}"}],
+                        [{"type": "callback", "text": "⏰ Задерживаюсь / продлить", "payload": f"guest:late_checkout:{target_apt_id}"}],
+                    ],
+                )
+                bot.send_message(
+                    user_id=user_id,
+                    text=f"✅ Уведомление о выезде повторно отправлено гостю {guest_name} ({apt_title}).",
+                )
+            except Exception as exc:
+                bot.send_message(
+                    user_id=user_id,
+                    text=f"⚠️ Не удалось отправить уведомление гостю {guest_name}: {exc}",
+                )
+        elif payload.startswith("admin:early_checkout:"):
+            if not (ADMIN_USER_ID.isdigit() and str(user_id) == ADMIN_USER_ID):
+                return
+            parts = payload.split(":")
+            if len(parts) < 4 or not parts[2].isdigit():
+                return
+            target_guest_id = int(parts[2])
+            target_apt_id = parts[3]
+            bookings = load_bookings()
+            key = str(target_guest_id)
+            rec = bookings.get(key) or APPROVED_GUESTS.get(target_guest_id) or {}
+            apt_title = APARTMENTS.get(target_apt_id, {}).get("title", target_apt_id or "квартиры")
+            guest_name = rec.get("full_name", f"user_id={target_guest_id}")
+            if rec.get("checked_out"):
+                bot.send_message(
+                    user_id=user_id,
+                    text=f"ℹ️ Выезд гостя {guest_name} ({apt_title}) уже был отмечен ранее.",
+                )
+                return
+            if key in bookings:
+                bookings[key]["checked_out"] = True
+                bookings[key]["checked_out_at"] = datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M")
+                bookings[key]["checked_out_by"] = "admin_early"
+                if not bookings[key].get("review_sent"):
+                    bookings[key]["review_due_ts"] = time.time() + 3600
+                    bookings[key]["review_sent"] = False
+                save_bookings(bookings)
+            if target_guest_id in APPROVED_GUESTS:
+                APPROVED_GUESTS[target_guest_id]["checked_out"] = True
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    f"✅ Отмечено: гость выехал раньше ({guest_name}, «{apt_title}»).\n"
+                    "Напоминания о выезде остановлены, через 1 час бот отправит гостю запрос на оценку проживания."
+                ),
+            )
         elif payload.startswith("guest:late_checkout:"):
             apt_id = payload.split(":", 2)[2]
             apt_info = APARTMENTS.get(apt_id, {})
@@ -3114,8 +3191,18 @@ def checkout_reminder_loop(bot: TelegramBotClient) -> None:
                             f"• Телефон: {rec.get('phone', '—')}"
                         )
                         if ADMIN_USER_ID.isdigit():
-                            bot.send_message(user_id=int(ADMIN_USER_ID), text=overdue_text)
-                        notify_admin_max(overdue_text)
+                            bot.send_message(
+                                user_id=int(ADMIN_USER_ID),
+                                text=overdue_text,
+                                buttons=[
+                                    [{"type": "callback", "text": "Отправить уведомление гостю", "payload": f"admin:remind_checkout:{guest_id}:{apt_id}"}],
+                                    [{"type": "callback", "text": "Гость выехал раньше", "payload": f"admin:early_checkout:{guest_id}:{apt_id}"}],
+                                ],
+                            )
+                        notify_admin_max(
+                            overdue_text
+                            + "\n\nОткройте Telegram, чтобы нажать «Отправить уведомление гостю» или «Гость выехал раньше»."
+                        )
                         rec["reminded_late"] = True
                         changed = True
                     except Exception as exc:

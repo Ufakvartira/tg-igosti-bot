@@ -725,6 +725,31 @@ def extract_greeting_name(full_name: str) -> str:
     return parts[0] if parts else "гость"
 
 
+GUEST_GREETING_GENITIVE = {
+    "1": "Жквартиры",
+    "2": "Жстудии",
+    "3": "Квартиры на Ибрагимова",
+    "4": "Черники",
+    "5": "Оливки",
+}
+
+
+def build_guest_greeting_text(apt_id: str) -> str:
+    apt = APARTMENTS[apt_id]
+    gen = GUEST_GREETING_GENITIVE.get(apt_id, apt["title"])
+    addr = apt["address"].replace("г. Уфа, ", "Уфа, ").replace("д. ", "")
+    ci, co = get_apt_times(apt_id)
+    return (
+        f"Здравствуйте! Спасибо за бронь «{gen}» ({addr}). Заезд с {ci}, выезд до {co}.\n\n"
+        "Для бесконтактного заселения найдите в поиске бот «Гид гостя» "
+        "(договор, оплата, код от замка, видео, Wi-Fi, гид по району):\n"
+        "• MAX: @id771001284350_bot\n"
+        "• Telegram: @igosti_ufa_bot\n\n"
+        f"Нажмите «Начать» / «Запустить» и выберите «{apt['title']}». "
+        "По вопросам пишите в боте или сюда — мы на связи!"
+    )
+
+
 def get_apt_times(apt_id: str) -> tuple[str, str]:
     """Возвращает (время заезда, время выезда) для конкретной квартиры."""
     if str(apt_id) in {"4", "5"}:
@@ -2823,9 +2848,22 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 "• /contracts [ГГГГ-ММ] — список и архив подписанных договоров\n"
                 "• /guests — скачать Excel-таблицу гостей (guests.xlsx)\n"
                 "• /done — завершить загрузку\n"
+                "• /privet1..5 — текст приветствия гостю для копирования (по квартире)\n"
                 "• /myid — показать ваш Telegram user_id"
             ),
         )
+        return
+
+    if is_admin and text.lower() in {"/privet", "/privet1", "/privet2", "/privet3", "/privet4", "/privet5"}:
+        cmd_p = text.lower()
+        if cmd_p == "/privet":
+            lines_p = ["Отправьте нужную команду, чтобы получить текст для гостя:"]
+            for aid_p, apt_p in APARTMENTS.items():
+                lines_p.append(f"• /privet{aid_p} — {apt_p['title']}")
+            bot.send_message(user_id=user_id, text="\n".join(lines_p))
+        else:
+            aid_p = cmd_p[-1]
+            bot.send_message(user_id=user_id, text=build_guest_greeting_text(aid_p))
         return
 
     if is_admin and text.lower() == "/guests":

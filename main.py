@@ -2464,6 +2464,56 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                     ),
                 )
             return
+        elif payload.startswith("admin:testdocs:"):
+            apt_id_t = payload.split(":", 2)[2].strip()
+            if apt_id_t not in APARTMENTS:
+                bot.send_message(user_id=user_id, text="Неизвестная квартира.")
+                return
+            apt_title_t = APARTMENTS[apt_id_t]["title"]
+            bot.send_message(user_id=user_id, text=f"Формирую тестовый комплект для «{apt_title_t}» (Договор, Акт, Справка)...")
+            try:
+                sample = _sample_reporting_data(apt_id_t)
+                send_reporting_docs_bundle(
+                    bot,
+                    user_id,
+                    sample,
+                    header_text=(
+                        f"🧪 Тестовый комплект для «{apt_title_t}»:\n"
+                        f"• Адрес: {APARTMENTS[apt_id_t]['address']}\n"
+                        f"• Период: {sample['checkin_date']} — {sample['checkout_date']} (5 сут.)\n"
+                        f"• Сумма: 28 500 ₽ → бот сам посчитал 5 700,00 ₽/сут."
+                    ),
+                )
+            except Exception as exc:
+                logger.exception("Ошибка в admin:testdocs: %s", exc)
+                bot.send_message(user_id=user_id, text=f"Не удалось сформировать тестовые документы: {exc}")
+            return
+        elif payload == "admin:open_testdocs":
+            btns_td = [
+                [{"type": "callback", "text": f"{aid_t}. {apt_t['title']}", "payload": f"admin:testdocs:{aid_t}"}]
+                for aid_t, apt_t in APARTMENTS.items()
+            ]
+            bot.send_message(user_id=user_id, text="Выберите квартиру для тестовых отчётных документов:", buttons=btns_td)
+            return
+        elif payload == "admin:open_privet":
+            btns_p = [
+                [{"type": "callback", "text": f"{aid_p}. {apt_p['title']}", "payload": f"admin:privet:{aid_p}"}]
+                for aid_p, apt_p in APARTMENTS.items()
+            ]
+            bot.send_message(user_id=user_id, text="Выберите квартиру, чтобы получить текст приветствия для гостя:", buttons=btns_p)
+            return
+        elif payload.startswith("admin:privet:"):
+            aid_p = payload.split(":", 2)[2].strip()
+            if aid_p in APARTMENTS:
+                bot.send_message(user_id=user_id, text=build_guest_greeting_text(aid_p))
+            return
+        elif payload == "admin:open_excel":
+            target_file = GUESTS_XLSX_PATH if GUESTS_XLSX_PATH.exists() else GUESTS_CSV_PATH
+            if not target_file.exists():
+                bot.send_message(user_id=user_id, text="Таблица гостей пока пуста — появится после первого подписанного договора.")
+            else:
+                bot.send_document(user_id=user_id, document=target_file, caption="📊 Таблица гостей (без паспорта)")
+            return
         elif payload == "admin:cancel_link":
             ADMIN_LINK_REPLY.pop(user_id, None)
             bot.send_message(user_id=user_id, text="Отправка ссылки отменена.")
@@ -2989,48 +3039,68 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
         return
 
     # Команды администратора
-    if is_admin and text.lower() == "/help":
+    if is_admin and text.lower() in {"/help", "/admin", "/commands"}:
         bot.send_message(
             user_id=user_id,
             text=(
-                "Команды администратора:\n"
+                "⚙️ Панель администратора (доступно только вам)\n\n"
+                "📄 Документы и гости:\n"
+                "• /testdocs [1..5] — тест отчётных документов (Договор, Акт, Справка)\n"
+                "• /privet1..5 — текст приветствия гостю для копирования\n"
+                "• /guests — скачать Excel-таблицу гостей (без паспорта)\n"
+                "• /contracts [ГГГГ-ММ] — архив подписанных договоров\n\n"
+                "🔐 Замки и медиа:\n"
                 "• /locks — список замков TTLock и их lockId\n"
-                "• /setvideo 1..5 — добавить видео/фото инструкции для квартиры\n"
+                "• /setvideo 1..5 — загрузить видео/фото инструкции\n"
                 "• /videos — сколько материалов сохранено по каждой квартире\n"
                 "• /clearvideo 1..5 — очистить материалы квартиры\n"
-                "• /settrash zh | a | grand — загрузить видео мусорки (156Ж, 156А, Grand&Grand)\n"
-                "• /setafisha — обновить текст афиши Уфы (вставьте подборку)\n"
-                "• /clearafisha — сбросить афишу к стандартному тексту\n"
-                "• /setsight — добавить фото достопримечательности Уфы с подписью (/done — завершить)\n"
-                "• /clearsights — очистить фото достопримечательностей\n"
-                "• /contracts [ГГГГ-ММ] — список и архив подписанных договоров\n"
-                "• /guests — скачать Excel-таблицу гостей (guests.xlsx)\n"
-                "• /done — завершить загрузку\n"
-                "• /privet1..5 — текст приветствия гостю для копирования (по квартире)\n"
-                "• /testdocs — тестовая отправка отчётных документов (Договор, Акт, Справка)\n"
+                "• /settrash zh|a|grand — видео мусорки (156Ж, 156А, Grand&Grand)\n"
+                "• /done — завершить загрузку\n\n"
+                "🗺 Гид по Уфе и сервис:\n"
+                "• /setafisha | /clearafisha — обновить / сбросить афишу\n"
+                "• /setsight | /clearsights — добавить / очистить достопримечательности\n"
                 "• /myid — показать ваш Telegram user_id"
             ),
+            buttons=[
+                [{"type": "callback", "text": "📑 Тест отчётных док-тов", "payload": "admin:open_testdocs"}],
+                [{"type": "callback", "text": "👋 Приветствие гостю (1–5)", "payload": "admin:open_privet"}],
+                [{"type": "callback", "text": "📊 Скачать таблицу гостей", "payload": "admin:open_excel"}],
+            ],
         )
         return
 
-    if is_admin and text.lower() == "/testdocs":
-        bot.send_message(user_id=user_id, text="Формирую тестовый комплект отчётных документов (Договор, Акт, Справка)...")
-        try:
-            sample = _sample_reporting_data()
-            send_reporting_docs_bundle(
-                bot,
-                user_id,
-                sample,
-                header_text=(
-                    "🧪 Тестовый комплект отчётных документов (так их получит гость в день выезда в 10:00):\n"
-                    f"• Гость: {sample['full_name']}\n"
-                    f"• Период: {sample['checkin_date']} — {sample['checkout_date']} (5 сут.)\n"
-                    f"• Общая сумма: 28 500 ₽ → бот сам посчитал 5 700,00 ₽/сут."
-                ),
+    if is_admin and text.lower().startswith("/testdocs"):
+        parts_td = text.strip().split()
+        apt_id_t = parts_td[1].strip() if len(parts_td) > 1 else ""
+        if apt_id_t in APARTMENTS:
+            apt_title_t = APARTMENTS[apt_id_t]["title"]
+            bot.send_message(user_id=user_id, text=f"Формирую тестовый комплект для «{apt_title_t}» (Договор, Акт, Справка)...")
+            try:
+                sample = _sample_reporting_data(apt_id_t)
+                send_reporting_docs_bundle(
+                    bot,
+                    user_id,
+                    sample,
+                    header_text=(
+                        f"🧪 Тестовый комплект для «{apt_title_t}»:\n"
+                        f"• Адрес: {APARTMENTS[apt_id_t]['address']}\n"
+                        f"• Период: {sample['checkin_date']} — {sample['checkout_date']} (5 сут.)\n"
+                        f"• Сумма: 28 500 ₽ → бот сам посчитал 5 700,00 ₽/сут."
+                    ),
+                )
+            except Exception as exc:
+                logger.exception("Ошибка в /testdocs: %s", exc)
+                bot.send_message(user_id=user_id, text=f"Не удалось сформировать тестовые документы: {exc}")
+        else:
+            btns_td = [
+                [{"type": "callback", "text": f"{aid_t}. {apt_t['title']}", "payload": f"admin:testdocs:{aid_t}"}]
+                for aid_t, apt_t in APARTMENTS.items()
+            ]
+            bot.send_message(
+                user_id=user_id,
+                text="Выберите квартиру для тестовой отправки отчётных документов (или введите /testdocs 1..5):",
+                buttons=btns_td,
             )
-        except Exception as exc:
-            logger.exception("Ошибка в /testdocs: %s", exc)
-            bot.send_message(user_id=user_id, text=f"Не удалось сформировать тестовые документы: {exc}")
         return
 
     if is_admin and text.lower() in {"/privet", "/privet1", "/privet2", "/privet3", "/privet4", "/privet5"}:
@@ -4207,10 +4277,11 @@ def generate_reporting_bundle(data: Dict[str, Any], tag: str = "guest") -> Dict[
     }
 
 
-def _sample_reporting_data() -> Dict[str, Any]:
-    """Тестовые данные для команды /testdocs (проверка внешнего вида отчётных документов)."""
+def _sample_reporting_data(apt_id: str = "3") -> Dict[str, Any]:
+    """Тестовые данные для команды /testdocs (поддерживает выбор квартиры 1..5)."""
+    aid = str(apt_id) if str(apt_id) in APARTMENTS else "3"
     return {
-        "apt_id": "3",
+        "apt_id": aid,
         "full_name": "Симоненко Дмитрий Алексеевич",
         "phone": "+7 (999) 123-45-67",
         "email": "test@igosti.ru",

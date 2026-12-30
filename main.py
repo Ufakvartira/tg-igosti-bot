@@ -1812,6 +1812,7 @@ def complete_signature(bot: TelegramBotClient, user_id: int, session: Dict[str, 
         "apt_id": session["apt_id"],
         "full_name": session["full_name"],
         "passport": session.get("passport", ""),
+        "signed_at": session.get("signed_at", ""),
         "phone": phone,
         "checkin_date": session["checkin_date"],
         "checkout_date": session["checkout_date"],
@@ -3779,13 +3780,23 @@ def build_reporting_contract_pdf(data: Dict[str, Any], out_path: Path) -> Path:
         f"E-mail: {REPORTING_LANDLORD['email']}<br/><br/>"
         "Подпись: ___________________ / Канунников В.С. /"
     )
+    signed_at_str = (data.get("signed_at") or "").strip() or ci_dt.strftime("%d.%m.%Y")
+    pep_box_contract = (
+        f"<font color='#1D4ED8'><b>✓ ПОДПИСАНО ПЭП (ФЗ-63)</b></font><br/>"
+        f"<font size='7.3' color='#334155'>"
+        f"Подписант: {guest_name}<br/>"
+        f"Тел.: {guest_phone}<br/>"
+        f"Дата/время: {signed_at_str}"
+        f"</font>"
+    )
     guest_block = (
         f"<b>АРЕНДАТОР:</b><br/>"
         f"{guest_name}<br/>"
         + (f"Паспорт: {guest_passport}<br/>" if guest_passport else "")
         + f"Тел.: {guest_phone}<br/>"
         + (f"E-mail: {guest_email}<br/>" if guest_email else "")
-        + "<br/><br/>Подпись: ___________________ / _________________ /"
+        + "<br/>"
+        + pep_box_contract
     )
     req_tbl = Table(
         [[Paragraph(ll_block, st_tbl), Paragraph(guest_block, st_tbl)]],
@@ -4142,7 +4153,12 @@ def build_reporting_act_pdf(data: Dict[str, Any], out_path: Path) -> Path:
                     st_p,
                 ),
                 Paragraph(
-                    f"_____________________ / {guest_name} /",
+                    f"<font color='#1D4ED8'><b>✓ ПОДПИСАНО ПЭП (ФЗ-63)</b></font><br/>"
+                    f"<font size='7.8' color='#334155'>"
+                    f"{guest_name}"
+                    + (f" · тел. {guest_phone}" if guest_phone else "")
+                    + f"<br/>Дата/время: {(data.get('signed_at') or '').strip() or ci_dt.strftime('%d.%m.%Y')}"
+                    f"</font>",
                     st_p,
                 ),
             ],
@@ -4322,6 +4338,7 @@ def _sample_reporting_data(apt_id: str = "3") -> Dict[str, Any]:
         "email": "test@igosti.ru",
         "checkin_date": "20.09.2026",
         "checkout_date": "25.09.2026",
+        "signed_at": "20.09.2026 14:23:15",
         "reporting_total_rub": 28500,
     }
 

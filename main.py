@@ -804,6 +804,86 @@ def find_expired_ttlock_passcodes(max_age_hours: int = 24) -> Dict[str, Any]:
         per_lock.append({"lock_id": lock_id, "lock_alias": lock_alias, "count": len(lock_expired), "samples": lock_expired[:5]})
     return {"items": items, "per_lock": per_lock}
 
+TTLOCK_AUTO_CLEAN_MARKER = DATA_DIR / "ttlock_last_cleanup.txt"
+
+
+def find_active_or_future_ttlock_passcodes() -> List[Dict[str, Any]]:
+    """Ищет только временные коды (type=3), которые ещё действуют или начнутся в будущем."""
+    locks = ttlock_client.list_locks()
+    now_ms = int(time.time() * 1000)
+    items: List[Dict[str, Any]] = []
+    for lock in locks:
+        lock_id = int(lock.get("lockId") or 0)
+        lock_alias = str(lock.get("lockAlias") or lock.get("lockName") or lock_id)
+        if not lock_id:
+            continue
+        for page_no in range(1, 6):
+            batch = ttlock_client.list_keyboard_passcodes(lock_id, page_no=page_no, page_size=200)
+            if not batch:
+                break
+            for p in batch:
+                pwd_type = int(p.get("keyboardPwdType") or 0)
+                end_ms = int(p.get("endDate") or 0)
+                pwd_id = int(p.get("keyboardPwdId") or 0)
+                if pwd_type == 3 and pwd_id and end_ms >= now_ms:
+                    end_str = datetime.fromtimestamp(end_ms / 1000.0, tz=UFA_TZ).strftime("%d.%m %H:%M")
+                    items.append({
+                        "lock_id": lock_id,
+                        "lock_alias": lock_alias,
+                        "pwd_id": pwd_id,
+                        "name": str(p.get("keyboardPwdName") or "без имени"),
+                        "pwd": str(p.get("keyboardPwd") or ""),
+                        "end_str": end_str,
+                    })
+            if len(batch) < 200:
+                break
+    items.sort(key=lambda x: (x["lock_alias"], x["end_str"]))
+    return items
+
+
+def run_daily_ttlock_cleanup_if_due(bot: Any, now_ufa: datetime) -> None:
+    """Раз в сутки (после 04:00 по Уфе) автоматически удаляет временные коды (type=3), истёкшие >24 ч назад."""
+    if not TTLOCK_CLIENT_ID:
+        return
+    if now_ufa.hour < 4:
+        return
+    today_key = now_ufa.strftime("%Y-%m-%d")
+    try:
+        if TTLOCK_AUTO_CLEAN_MARKER.exists() and TTLOCK_AUTO_CLEAN_MARKER.read_text(encoding="utf-8").strip() == today_key:
+            return
+    except Exception:
+        pass
+
+    try:
+        res = find_expired_ttlock_passcodes(max_age_hours=24)
+        items = res["items"]
+        deleted = 0
+        failed = 0
+        for it in items:
+            try:
+                ttlock_client.delete_keyboard_passcode(it["lock_id"], it["pwd_id"])
+                deleted += 1
+            except Exception as exc:
+                failed += 1
+                logger.warning("Автоочистка TTLock: ошибка удаления %s на %s: %s", it["pwd_id"], it["lock_id"], exc)
+            time.sleep(0.25)
+        try:
+            TTLOCK_AUTO_CLEAN_MARKER.parent.mkdir(parents=True, exist_ok=True)
+            TTLOCK_AUTO_CLEAN_MARKER.write_text(today_key, encoding="utf-8")
+        except Exception:
+            pass
+        if (deleted > 0 or failed > 0) and ADMIN_USER_ID.isdigit():
+            bot.send_message(
+                user_id=int(ADMIN_USER_ID),
+                text=(
+                    f"🧹 Ежедневная автоочистка TTLock ({now_ufa.strftime('%d.%m.%Y')}):\n"
+                    f"• Удалено истёкших кодов (>24 ч): {deleted} шт.\n"
+                    f"• Ошибок: {failed} шт."
+                ),
+            )
+    except Exception as exc:
+        logger.warning("Ошибка в автоочистке TTLock: %s", exc)
+
 
 
 def extract_greeting_name(full_name: str) -> str:
@@ -2676,6 +2756,59 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 logger.exception("Ошибка при удалении кодов TTLock: %s", exc)
                 bot.send_message(user_id=user_id, text=f"Ошибка очистки замков TTLock: {exc}")
             return
+        elif payload == "admin:delcode_menu":
+            bot.send_message(user_id=user_id, text="Загружаю действующие и будущие временные коды TTLock...")
+            try:
+                items = find_active_or_future_ttlock_passcodes()
+                if not items:
+                    bot.send_message(user_id=user_id, text="Действующих или будущих временных кодов (type=3) не найдено.")
+                    return
+                btns = []
+                for it in items[:25]:
+                    short_alias = it["lock_alias"][:14]
+                    short_name = it["name"][:18]
+                    label = f"🔑 {short_name} · {short_alias} (до {it['end_str']})"
+                    btns.append([{"type": "callback", "text": label[:60], "payload": f"admin:delcode_ask:{it['lock_id']}:{it['pwd_id']}"}])
+                bot.send_message(
+                    user_id=user_id,
+                    text=(
+                        f"Выберите код гостя, который нужно срочно удалить (показано {len(btns)} из {len(items)}):\n"
+                        "Постоянные коды (type=2) здесь скрыты и защищены."
+                    ),
+                    buttons=btns,
+                )
+            except Exception as exc:
+                logger.exception("Ошибка в admin:delcode_menu: %s", exc)
+                bot.send_message(user_id=user_id, text=f"Не удалось загрузить коды TTLock: {exc}")
+            return
+        elif payload.startswith("admin:delcode_ask:"):
+            parts_dc = payload.split(":")
+            if len(parts_dc) == 4 and parts_dc[2].isdigit() and parts_dc[3].isdigit():
+                lid, pid = int(parts_dc[2]), int(parts_dc[3])
+                bot.send_message(
+                    user_id=user_id,
+                    text=f"⚠️ Точно удалить этот код с замка прямо сейчас?\nГость больше не сможет открыть дверь.",
+                    buttons=[
+                        [
+                            {"type": "callback", "text": "🗑 Да, удалить код", "payload": f"admin:delcode_yes:{lid}:{pid}"},
+                            {"type": "callback", "text": "Отмена", "payload": "admin:delcode_cancel"},
+                        ]
+                    ],
+                )
+            return
+        elif payload == "admin:delcode_cancel":
+            bot.send_message(user_id=user_id, text="👌 Удаление отменено, код продолжает работать.")
+            return
+        elif payload.startswith("admin:delcode_yes:"):
+            parts_dc = payload.split(":")
+            if len(parts_dc) == 4 and parts_dc[2].isdigit() and parts_dc[3].isdigit():
+                lid, pid = int(parts_dc[2]), int(parts_dc[3])
+                try:
+                    ttlock_client.delete_keyboard_passcode(lid, pid)
+                    bot.send_message(user_id=user_id, text="✅ Код успешно удалён с замка — доступ закрыт немедленно.")
+                except Exception as exc:
+                    bot.send_message(user_id=user_id, text=f"Не удалось удалить код: {exc}")
+            return
         elif payload == "admin:cancel_link":
             ADMIN_LINK_REPLY.pop(user_id, None)
             bot.send_message(user_id=user_id, text="Отправка ссылки отменена.")
@@ -3217,7 +3350,8 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 "• /contracts [ГГГГ-ММ] — архив подписанных договоров\n\n"
                 "🔐 Замки и медиа:\n"
                 "• /locks — список замков TTLock и их lockId\n"
-                "• /cleanlocks — проверить и удалить истёкшие коды (>24 ч)\n"
+                "• /cleanlocks — проверить и удалить истёкшие коды (>24 ч; авто — раз в сутки в 04:00)\n"
+                "• /delcode — срочно удалить действующий код гостя (досрочный выезд)\n"
                 "• /setvideo 1..5 — загрузить видео/фото инструкции\n"
                 "• /videos — сколько материалов сохранено по каждой квартире\n"
                 "• /clearvideo 1..5 — очистить материалы квартиры\n"
@@ -3233,8 +3367,35 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 [{"type": "callback", "text": "👋 Приветствие гостю (1–5)", "payload": "admin:open_privet"}],
                 [{"type": "callback", "text": "📊 Скачать таблицу гостей", "payload": "admin:open_excel"}],
                 [{"type": "callback", "text": "🧹 Очистка кодов TTLock", "payload": "admin:cleanlocks_preview"}],
+                [{"type": "callback", "text": "🔑 Удалить код гостя", "payload": "admin:delcode_menu"}],
             ],
         )
+        return
+
+    if is_admin and text.lower() == "/delcode":
+        bot.send_message(user_id=user_id, text="Загружаю действующие и будущие временные коды TTLock...")
+        try:
+            items = find_active_or_future_ttlock_passcodes()
+            if not items:
+                bot.send_message(user_id=user_id, text="Действующих или будущих временных кодов (type=3) не найдено.")
+                return
+            btns = []
+            for it in items[:25]:
+                short_alias = it["lock_alias"][:14]
+                short_name = it["name"][:18]
+                label = f"🔑 {short_name} · {short_alias} (до {it['end_str']})"
+                btns.append([{"type": "callback", "text": label[:60], "payload": f"admin:delcode_ask:{it['lock_id']}:{it['pwd_id']}"}])
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    f"Выберите код гостя, который нужно срочно удалить (показано {len(btns)} из {len(items)}):\n"
+                    "Постоянные коды (type=2) здесь скрыты и защищены."
+                ),
+                buttons=btns,
+            )
+        except Exception as exc:
+            logger.exception("Ошибка в /delcode: %s", exc)
+            bot.send_message(user_id=user_id, text=f"Не удалось загрузить коды TTLock: {exc}")
         return
 
     if is_admin and text.lower() == "/cleanlocks":
@@ -4548,6 +4709,7 @@ def checkout_reminder_loop(bot: TelegramBotClient) -> None:
             rem_minutes = rem_h * 60 + rem_m
             late_minutes = 12 * 60 + 5
             now_ts = time.time()
+            run_daily_ttlock_cleanup_if_due(bot, now_ufa)
 
             bookings = load_bookings()
             changed = False

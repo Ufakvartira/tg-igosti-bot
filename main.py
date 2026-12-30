@@ -3334,31 +3334,31 @@ REPORTING_LANDLORD = {
 REPORTING_APT_META: Dict[str, Dict[str, str]] = {
     "1": {
         "rooms_label": "двухкомнатные апартаменты",
-        "rooms_prep": "двухкомнатных апартаментах",
+        "rooms_prep": "апартаментах",
         "short_address": "г. Уфа, ул. Пархоменко, д. 156Ж, кв. 92",
         "ownership_ref": "",
     },
     "2": {
         "rooms_label": "апартаменты-студия",
-        "rooms_prep": "апартаментах-студии",
+        "rooms_prep": "апартаментах",
         "short_address": "г. Уфа, ул. Пархоменко, д. 156Ж, кв. 92",
         "ownership_ref": "",
     },
     "3": {
         "rooms_label": "однокомнатные апартаменты",
-        "rooms_prep": "однокомнатных апартаментах",
+        "rooms_prep": "апартаментах",
         "short_address": "г. Уфа, б-р Ибрагимова, д. 90/2, кв. 476",
         "ownership_ref": "02:55:010503:1017-02/372/2023-1",
     },
     "4": {
         "rooms_label": "апартаменты-студия",
-        "rooms_prep": "апартаментах-студии",
+        "rooms_prep": "апартаментах",
         "short_address": "г. Уфа, ул. Пархоменко, д. 156А, кв. 4",
         "ownership_ref": "",
     },
     "5": {
         "rooms_label": "апартаменты-студия",
-        "rooms_prep": "апартаментах-студии",
+        "rooms_prep": "апартаментах",
         "short_address": "г. Уфа, ул. Пархоменко, д. 156А, кв. 4",
         "ownership_ref": "",
     },
@@ -3711,8 +3711,6 @@ def build_reporting_contract_pdf(data: Dict[str, Any], out_path: Path) -> Path:
             sig_h=12 * mm,
         )
 
-    doc.build(story, onFirstPage=lambda c, d: None, onLaterPages=_on_page_end)
-    # Если договор уместился на 1 страницу, ставим печать/подпись на первой странице
     return _ensure_contract_stamp(out_path, ll_block, guest_block, doc_num, ci_dt, co_dt, address, rooms_label, ownership_ref, ci_time, co_time, nights, per_night, total_rub, guest_name, guest_phone, guest_passport, guest_email, font_reg, font_bold)
 
 
@@ -3738,17 +3736,7 @@ def _ensure_contract_stamp(
     font_reg: str,
     font_bold: str,
 ) -> Path:
-    """Гарантированно рисует печать и подпись на 1-й странице, если договор компактный (1 стр.)."""
-    try:
-        import pypdf
-    except Exception:
-        return out_path
-    try:
-        reader = pypdf.PdfReader(str(out_path))
-        if len(reader.pages) != 1:
-            return out_path
-    except Exception:
-        return out_path
+    """Гарантированно рисует печать и подпись на договоре без зависимости от pypdf."""
 
     # Пересобираем в 1 страницу с печатью на ней же (координаты под нижнюю часть таблицы)
     doc = SimpleDocTemplate(

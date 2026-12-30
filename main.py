@@ -713,7 +713,97 @@ class TTLockClient:
         return data.get("list") or []
 
 
+    def list_keyboard_passcodes(
+        self,
+        lock_id: int,
+        page_no: int = 1,
+        page_size: int = 200,
+    ) -> List[Dict[str, Any]]:
+        token = self._get_token()
+        resp = requests.get(
+            f"{TTLOCK_API_BASE}/v3/lock/listKeyboardPwd",
+            params={
+                "clientId": TTLOCK_CLIENT_ID,
+                "accessToken": token,
+                "lockId": lock_id,
+                "pageNo": page_no,
+                "pageSize": page_size,
+                "date": int(time.time() * 1000),
+            },
+            timeout=25,
+        )
+        data = resp.json()
+        if data.get("errcode"):
+            raise RuntimeError(f"TTLock listKeyboardPwd errcode={data.get('errcode')}: {data.get('errmsg')}")
+        return data.get("list") or []
+
+    def delete_keyboard_passcode(self, lock_id: int, keyboard_pwd_id: int) -> Dict[str, Any]:
+        token = self._get_token()
+        resp = requests.post(
+            f"{TTLOCK_API_BASE}/v3/keyboardPwd/delete",
+            data={
+                "clientId": TTLOCK_CLIENT_ID,
+                "accessToken": token,
+                "lockId": lock_id,
+                "keyboardPwdId": keyboard_pwd_id,
+                "deleteType": 2,  # 2 = via Wi-Fi gateway
+                "date": int(time.time() * 1000),
+            },
+            timeout=25,
+        )
+        data = resp.json()
+        if data.get("errcode"):
+            raise RuntimeError(f"TTLock delete errcode={data.get('errcode')}: {data.get('errmsg')}")
+        return data
+
+
 ttlock_client = TTLockClient()
+
+def format_ttlock_guest_name(full_name: str) -> str:
+    """Из 'Иванов Иван Петрович' возвращает 'Иванов Иван' (без отчества)."""
+    parts = [x.strip() for x in (full_name or "").split() if x.strip()]
+    if len(parts) >= 2:
+        return f"{parts[0]} {parts[1]}"
+    return parts[0] if parts else "Гость"
+
+
+def find_expired_ttlock_passcodes(max_age_hours: int = 24) -> Dict[str, Any]:
+    """Ищет только временные коды (type=3), срок действия которых истёк > max_age_hours назад."""
+    locks = ttlock_client.list_locks()
+    cutoff_ms = int(time.time() * 1000) - max_age_hours * 3600 * 1000
+    items: List[Dict[str, Any]] = []
+    per_lock: List[Dict[str, Any]] = []
+    for lock in locks:
+        lock_id = int(lock.get("lockId") or 0)
+        lock_alias = str(lock.get("lockAlias") or lock.get("lockName") or lock_id)
+        if not lock_id:
+            continue
+        lock_expired: List[Dict[str, Any]] = []
+        for page_no in range(1, 6):
+            batch = ttlock_client.list_keyboard_passcodes(lock_id, page_no=page_no, page_size=200)
+            if not batch:
+                break
+            for p in batch:
+                pwd_type = int(p.get("keyboardPwdType") or 0)
+                end_ms = int(p.get("endDate") or 0)
+                pwd_id = int(p.get("keyboardPwdId") or 0)
+                # Строго только временные коды (3) с истёкшим endDate
+                if pwd_type == 3 and pwd_id and end_ms > 0 and end_ms < cutoff_ms:
+                    end_str = datetime.fromtimestamp(end_ms / 1000.0, tz=UFA_TZ).strftime("%d.%m.%Y %H:%M")
+                    entry = {
+                        "lock_id": lock_id,
+                        "lock_alias": lock_alias,
+                        "pwd_id": pwd_id,
+                        "name": str(p.get("keyboardPwdName") or "без имени"),
+                        "end_str": end_str,
+                    }
+                    lock_expired.append(entry)
+                    items.append(entry)
+            if len(batch) < 200:
+                break
+        per_lock.append({"lock_id": lock_id, "lock_alias": lock_alias, "count": len(lock_expired), "samples": lock_expired[:5]})
+    return {"items": items, "per_lock": per_lock}
+
 
 
 def extract_greeting_name(full_name: str) -> str:
@@ -805,7 +895,7 @@ def generate_guest_passcode_for_locks(
                     passcode=code_candidate,
                     start_ms=start_ms,
                     end_ms=end_ms,
-                    name=f"{full_name[:25]} {checkin_str}",
+                    name=f"{format_ttlock_guest_name(full_name)} {checkin_str}",
                 )
             except Exception as exc:
                 last_err = exc
@@ -2531,6 +2621,61 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 session["step"] = "checkin_date"
                 bot.send_message(user_id=user_id, text="Отлично, отмечено: бронь напрямую.\n\nШаг 4 из 7. Укажите дату заезда (например: 20.12.2026):")
             return
+        elif payload == "admin:cleanlocks_preview":
+            bot.send_message(user_id=user_id, text="Проверяю замки TTLock на истёкшие временные коды (старше 24 ч)...")
+            try:
+                res = find_expired_ttlock_passcodes(max_age_hours=24)
+                items = res["items"]
+                if not items:
+                    bot.send_message(user_id=user_id, text="✅ На всех замках нет истёкших временных кодов старше 24 часов — чистить нечего.")
+                    return
+                lines = [f"🧹 Найдено истёкших временных кодов (старше 24 ч): {len(items)} шт.\n"]
+                for info in res["per_lock"]:
+                    lines.append(f"• {info['lock_alias']}: {info['count']} шт.")
+                    for s in info["samples"]:
+                        lines.append(f"   — {s['name']} (до {s['end_str']})")
+                lines.append("\nПостоянные коды (type=2), действующие и будущие НЕ будут затронуты.")
+                bot.send_message(
+                    user_id=user_id,
+                    text="\n".join(lines)[:3800],
+                    buttons=[
+                        [{"type": "callback", "text": f"🗑 Удалить истёкшие ({len(items)} шт.)", "payload": "admin:cleanlocks_confirm"}],
+                    ],
+                )
+            except Exception as exc:
+                logger.exception("Ошибка при проверке кодов TTLock: %s", exc)
+                bot.send_message(user_id=user_id, text=f"Не удалось проверить замки TTLock: {exc}")
+            return
+        elif payload == "admin:cleanlocks_confirm":
+            bot.send_message(user_id=user_id, text="Удаляю истёкшие временные коды с замков TTLock...")
+            try:
+                res = find_expired_ttlock_passcodes(max_age_hours=24)
+                items = res["items"]
+                if not items:
+                    bot.send_message(user_id=user_id, text="✅ Истёкших кодов уже нет.")
+                    return
+                deleted = 0
+                failed = 0
+                for it in items:
+                    try:
+                        ttlock_client.delete_keyboard_passcode(it["lock_id"], it["pwd_id"])
+                        deleted += 1
+                    except Exception as exc:
+                        failed += 1
+                        logger.warning("Не удалось удалить код %s на замке %s: %s", it["pwd_id"], it["lock_id"], exc)
+                    time.sleep(0.25)
+                bot.send_message(
+                    user_id=user_id,
+                    text=(
+                        f"✅ Очистка завершена!\n"
+                        f"• Удалено: {deleted} шт.\n"
+                        f"• Ошибок: {failed} шт."
+                    ),
+                )
+            except Exception as exc:
+                logger.exception("Ошибка при удалении кодов TTLock: %s", exc)
+                bot.send_message(user_id=user_id, text=f"Ошибка очистки замков TTLock: {exc}")
+            return
         elif payload == "admin:cancel_link":
             ADMIN_LINK_REPLY.pop(user_id, None)
             bot.send_message(user_id=user_id, text="Отправка ссылки отменена.")
@@ -3072,6 +3217,7 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 "• /contracts [ГГГГ-ММ] — архив подписанных договоров\n\n"
                 "🔐 Замки и медиа:\n"
                 "• /locks — список замков TTLock и их lockId\n"
+                "• /cleanlocks — проверить и удалить истёкшие коды (>24 ч)\n"
                 "• /setvideo 1..5 — загрузить видео/фото инструкции\n"
                 "• /videos — сколько материалов сохранено по каждой квартире\n"
                 "• /clearvideo 1..5 — очистить материалы квартиры\n"
@@ -3086,8 +3232,35 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 [{"type": "callback", "text": "📑 Тест отчётных док-тов", "payload": "admin:open_testdocs"}],
                 [{"type": "callback", "text": "👋 Приветствие гостю (1–5)", "payload": "admin:open_privet"}],
                 [{"type": "callback", "text": "📊 Скачать таблицу гостей", "payload": "admin:open_excel"}],
+                [{"type": "callback", "text": "🧹 Очистка кодов TTLock", "payload": "admin:cleanlocks_preview"}],
             ],
         )
+        return
+
+    if is_admin and text.lower() == "/cleanlocks":
+        bot.send_message(user_id=user_id, text="Проверяю замки TTLock на истёкшие временные коды (старше 24 ч)...")
+        try:
+            res = find_expired_ttlock_passcodes(max_age_hours=24)
+            items = res["items"]
+            if not items:
+                bot.send_message(user_id=user_id, text="✅ На всех замках нет истёкших временных кодов старше 24 часов — чистить нечего.")
+                return
+            lines = [f"🧹 Найдено истёкших временных кодов (старше 24 ч): {len(items)} шт.\n"]
+            for info in res["per_lock"]:
+                lines.append(f"• {info['lock_alias']}: {info['count']} шт.")
+                for s in info["samples"]:
+                    lines.append(f"   — {s['name']} (до {s['end_str']})")
+            lines.append("\nПостоянные коды (type=2), действующие и будущие НЕ будут затронуты.")
+            bot.send_message(
+                user_id=user_id,
+                text="\n".join(lines)[:3800],
+                buttons=[
+                    [{"type": "callback", "text": f"🗑 Удалить истёкшие ({len(items)} шт.)", "payload": "admin:cleanlocks_confirm"}],
+                ],
+            )
+        except Exception as exc:
+            logger.exception("Ошибка в /cleanlocks: %s", exc)
+            bot.send_message(user_id=user_id, text=f"Не удалось проверить замки TTLock: {exc}")
         return
 
     if is_admin and text.lower().startswith("/testdocs"):

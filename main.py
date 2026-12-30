@@ -1055,7 +1055,7 @@ def build_contract_pdf(data: Dict[str, Any], out_path: Path, signed: bool = Fals
                     "путём передачи данных и нажатия кнопки подтверждения / заселения в Квартиру."
                 ),
                 "4.4. Настоящий договор является акцептом публичной оферты Наймодателя. Наниматель подтверждает "
-                "согласие на обработку персональных данных (ФИО, паспортные данные, фото разворота паспорта, "
+                "согласие на обработку персональных данных (ФИО, серия и номер паспорта, "
                 "контактный телефон) в соответствии с ФЗ № 152-ФЗ «О персональных данных» в целях заключения "
                 "и исполнения договора найма и идентификации при заселении.",
             ],
@@ -1176,7 +1176,7 @@ OFFER_FULL_TEXT = (
     "2. Предмет оферты: заключение договора краткосрочного найма жилого помещения на условиях, "
     "указанных в формируемом договоре (заезд с 14:00 / 15:00, выезд до 12:00 / 13:00 — в зависимости от квартиры, запрет курения и вечеринок, "
     "режим тишины с 23:00 до 08:00). Акцептом оферты является нажатие кнопки согласия и подписание договора ПЭП в MAX.\n"
-    "3. Персональные данные: ФИО, серия и номер паспорта, фото разворота паспорта, номер телефона, "
+    "3. Персональные данные: ФИО, серия и номер паспорта, номер телефона, "
     "даты заезда/выезда и ID пользователя MAX.\n"
     "4. Цель обработки (ст. 6 и ст. 9 ФЗ № 152-ФЗ): идентификация Нанимателя при заселении, "
     "заключение и исполнение договора краткосрочного найма жилого помещения.\n"
@@ -1430,7 +1430,7 @@ def show_confirmation(bot: TelegramBotClient, user_id: int, session: Dict[str, A
         f"• Квартира: {apt['title']} ({apt['address']})\n"
         f"• ФИО: {session['full_name']}\n"
         f"• Паспорт: {session.get('passport', '—')}\n"
-        f"• Фото паспорта: {'прикреплено' if session.get('passport_photo_id') else 'не прикреплено'}\n"
+        f"• Ваучер брони: {'бронь напрямую' if session.get('direct_booking') else ('прикреплён' if session.get('passport_photo_id') else 'не прикреплён')}\n"
         f"• Дата заезда: {session['checkin_date']} (с {get_apt_times(session.get('apt_id', ''))[0]})\n"
         f"• Дата выезда: {session['checkout_date']} (до {get_apt_times(session.get('apt_id', ''))[1]})\n"
         f"• Сервис бронирования: {session['booking_source']}\n"
@@ -1463,7 +1463,7 @@ def show_edit_menu(bot: TelegramBotClient, user_id: int) -> None:
         ],
         [
             {"type": "callback", "text": "Сервис", "payload": "edit:booking_source"},
-            {"type": "callback", "text": "Фото паспорта", "payload": "edit:passport_photo"},
+            {"type": "callback", "text": "Ваучер брони", "payload": "edit:passport_photo"},
         ],
         [{"type": "callback", "text": "Назад к проверке", "payload": "edit:back"}],
     ]
@@ -1773,13 +1773,13 @@ def complete_signature(bot: TelegramBotClient, user_id: int, session: Dict[str, 
         admin_id = int(ADMIN_USER_ID)
         if session.get("passport_photo_id"):
             try:
-                p_caption = f"Фото разворота паспорта: {session['full_name']} (паспорт {session.get('passport', '—')})"
+                p_caption = f"Скриншот ваучера брони: {session['full_name']}"
                 if session.get("passport_photo_type") == "document":
                     bot.send_document(user_id=admin_id, document=session["passport_photo_id"], caption=p_caption)
                 else:
                     bot.send_photo(user_id=admin_id, photo=session["passport_photo_id"], caption=p_caption)
             except Exception as exc:
-                logger.warning("Не удалось отправить фото паспорта админу: %s", exc)
+                logger.warning("Не удалось отправить скриншот ваучера админу: %s", exc)
 
         admin_text = (
             "Подписанный договор на проверку:\n"
@@ -1811,6 +1811,7 @@ def complete_signature(bot: TelegramBotClient, user_id: int, session: Dict[str, 
     PENDING_APPROVALS[user_id] = {
         "apt_id": session["apt_id"],
         "full_name": session["full_name"],
+        "passport": session.get("passport", ""),
         "phone": phone,
         "checkin_date": session["checkin_date"],
         "checkout_date": session["checkout_date"],
@@ -2514,6 +2515,21 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
             else:
                 bot.send_document(user_id=user_id, document=target_file, caption="📊 Таблица гостей (без паспорта)")
             return
+        elif payload == "guest:direct_booking":
+            session = USER_SESSIONS.get(user_id)
+            if not session:
+                bot.send_message(user_id=user_id, text="Сессия не найдена. Начните оформление командой /start.")
+                return
+            session["direct_booking"] = True
+            session.pop("passport_photo_id", None)
+            session.pop("passport_photo_type", None)
+            if session.get("edit_mode"):
+                session["edit_mode"] = False
+                show_confirmation(bot, user_id, session)
+            else:
+                session["step"] = "checkin_date"
+                bot.send_message(user_id=user_id, text="Отлично, отмечено: бронь напрямую.\n\nШаг 4 из 7. Укажите дату заезда (например: 20.12.2026):")
+            return
         elif payload == "admin:cancel_link":
             ADMIN_LINK_REPLY.pop(user_id, None)
             bot.send_message(user_id=user_id, text="Отправка ссылки отменена.")
@@ -2668,7 +2684,11 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 bot.send_message(user_id=user_id, text="Введите исправленные серию и номер паспорта (например: 8012 345678):")
             elif field == "passport_photo":
                 session["step"] = "passport_photo"
-                bot.send_message(user_id=user_id, text="Пришлите новое фото разворота паспорта (страница с фотографией и данными):")
+                bot.send_message(
+                    user_id=user_id,
+                    text="Пришлите скриншот ваучера бронирования с сервиса или нажмите «🤝 Бронь напрямую»:",
+                    buttons=[[{"type": "callback", "text": "🤝 Бронь напрямую", "payload": "guest:direct_booking"}]],
+                )
             elif field == "checkin_date":
                 session["step"] = "checkin_date"
                 bot.send_message(user_id=user_id, text="Введите исправленную дату заезда (например: 16.12.2026):")
@@ -3302,16 +3322,30 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
             show_confirmation(bot, user_id, session)
         else:
             session["step"] = "passport_photo"
-            bot.send_message(user_id=user_id, text="Шаг 3 из 7. Пришлите, пожалуйста, фото разворота паспорта (страницы с фотографией и основными данными):")
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    "Шаг 3 из 7. Пришлите, пожалуйста, скриншот ваучера бронирования с сервиса "
+                    "(Авито, Суточно, Островок и т.п.).\n"
+                    "Если бронировали напрямую — нажмите кнопку ниже:"
+                ),
+                buttons=[[{"type": "callback", "text": "🤝 Бронь напрямую", "payload": "guest:direct_booking"}]],
+            )
     elif step == "passport_photo":
         if msg.get("photo"):
             session["passport_photo_id"] = msg["photo"][-1].get("file_id")
             session["passport_photo_type"] = "photo"
+            session["direct_booking"] = False
         elif msg.get("document"):
             session["passport_photo_id"] = msg["document"].get("file_id")
             session["passport_photo_type"] = "document"
+            session["direct_booking"] = False
         else:
-            bot.send_message(user_id=user_id, text="Пожалуйста, прикрепите именно фотографию (или скан-файл) разворота паспорта.")
+            bot.send_message(
+                user_id=user_id,
+                text="Прикрепите скриншот ваучера бронирования (фото или файл) либо нажмите кнопку «🤝 Бронь напрямую».",
+                buttons=[[{"type": "callback", "text": "🤝 Бронь напрямую", "payload": "guest:direct_booking"}]],
+            )
             return
         if is_edit:
             show_confirmation(bot, user_id, session)
@@ -4283,6 +4317,7 @@ def _sample_reporting_data(apt_id: str = "3") -> Dict[str, Any]:
     return {
         "apt_id": aid,
         "full_name": "Симоненко Дмитрий Алексеевич",
+        "passport": "8012 345678",
         "phone": "+7 (999) 123-45-67",
         "email": "test@igosti.ru",
         "checkin_date": "20.09.2026",

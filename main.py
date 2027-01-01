@@ -3141,6 +3141,21 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     except Exception as exc:
                         logger.warning("Не удалось отправить план выезда админу: %s", exc)
             return
+        elif payload == "admin:open_testtrash":
+            btns_tt = [
+                [{"type": "callback", "text": f"{aid_t}. {apt_t['title']}", "payload": f"admin:testtrash:{aid_t}"}]
+                for aid_t, apt_t in APARTMENTS.items()
+            ]
+            bot.send_message(user_id=user_id, text="Выберите квартиру для теста напоминания (видео мусорки + кнопки выезда/продления):", buttons=btns_tt)
+            return
+        elif payload.startswith("admin:testtrash:"):
+            apt_id_t = payload.split(":", 2)[2].strip()
+            if apt_id_t in APARTMENTS:
+                try:
+                    _send_test_eve_reminder(bot, user_id, apt_id_t)
+                except Exception as exc:
+                    bot.send_message(user_id=user_id, text=f"Ошибка тестовой отправки: {exc}")
+            return
         elif payload == "admin:cancel_link":
             ADMIN_LINK_REPLY.pop(user_id, None)
             bot.send_message(user_id=user_id, text="Отправка ссылки отменена.")
@@ -3575,6 +3590,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     "⚙️ Панель администратора (доступно только вам)\n\n"
                     "📄 Документы и гости:\n"
                     "• /testdocs [1..5] — тест отчётных документов (Договор, Акт, Справка)\n"
+                    "• /testtrash [1..5] — тест вечернего напоминания (видео мусорки + кнопки выезда)\n"
                     "• /privet1..5 — текст приветствия гостю для копирования\n"
                     "• /excel — скачать Excel-таблицу гостей (без паспорта)\n"
                     "• /contracts [ГГГГ-ММ] — архив подписанных договоров\n\n"
@@ -3597,6 +3613,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     [{"type": "callback", "text": "📊 Скачать таблицу гостей", "payload": "admin:open_excel"}],
                     [{"type": "callback", "text": "🧹 Очистка кодов TTLock", "payload": "admin:cleanlocks_preview"}],
                     [{"type": "callback", "text": "🔑 Удалить код гостя", "payload": "admin:delcode_menu"}],
+                    [{"type": "callback", "text": "🗑 Тест напоминания о мусоре", "payload": "admin:open_testtrash"}],
                 ],
             )
             return
@@ -3651,6 +3668,26 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
             except Exception as exc:
                 logger.exception("Ошибка в /cleanlocks: %s", exc)
                 bot.send_message(user_id=user_id, text=f"Не удалось проверить замки TTLock: {exc}")
+            return
+
+        if is_admin and text.strip().lower().startswith("/testtrash"):
+            parts_tt = text.strip().split()
+            apt_id_t = parts_tt[1].strip() if len(parts_tt) > 1 else ""
+            if apt_id_t in APARTMENTS:
+                try:
+                    _send_test_eve_reminder(bot, user_id, apt_id_t)
+                except Exception as exc:
+                    bot.send_message(user_id=user_id, text=f"Ошибка тестовой отправки: {exc}")
+            else:
+                btns_tt = [
+                    [{"type": "callback", "text": f"{aid_t}. {apt_t['title']}", "payload": f"admin:testtrash:{aid_t}"}]
+                    for aid_t, apt_t in APARTMENTS.items()
+                ]
+                bot.send_message(
+                    user_id=user_id,
+                    text="Выберите квартиру для теста напоминания (видео мусорки + кнопки выезда/продления):",
+                    buttons=btns_tt,
+                )
             return
 
         if is_admin and text.strip().lower().startswith("/testdocs"):
@@ -5062,6 +5099,33 @@ def _get_late_checkout_cutoff(apt_id: str) -> tuple[str, str]:
         co_h, co_m = 12, 0
     half_h = (co_h + 3) % 24
     return co_t, f"{half_h:02d}:{co_m:02d}"
+
+
+def _send_test_eve_reminder(bot: Any, target_user_id: int, apt_id: str) -> None:
+    """Тестовая отправка админу точного вечернего напоминания (видео мусорки + кнопки выезда/продления)."""
+    apt_title_t = APARTMENTS.get(apt_id, {}).get("title", apt_id)
+    co_t, half_t = _get_late_checkout_cutoff(apt_id)
+    _send_trash_video_reminder(
+        bot,
+        target_user_id,
+        apt_id,
+        "🗑 Видео: где находятся мусорные контейнеры (если планируете ранний выезд — можно вынести с вечера или по пути утром).",
+    )
+    bot.send_message(
+        user_id=target_user_id,
+        text=(
+            f"Добрый вечер, Дмитрий Алексеевич! Напоминаем, что завтра выезд из «{apt_title_t}» до {co_t}.\n\n"
+            f"Подскажите, пожалуйста, ваши планы на завтра 👇\n"
+            f"• Поздний выезд до {half_t} — оплата как за полсуток\n"
+            f"• Поздний выезд после {half_t} — оплата как за сутки"
+        ),
+        buttons=[
+            [{"type": "callback", "text": f"✅ Выеду по правилам до {co_t}", "payload": f"guest:co_plan:ontime:{apt_id}"}],
+            [{"type": "callback", "text": f"⏰ Поздний выезд до {half_t} (½ сут.)", "payload": f"guest:co_plan:half:{apt_id}"}],
+            [{"type": "callback", "text": f"🌙 Поздний выезд после {half_t} (1 сут.)", "payload": f"guest:co_plan:full:{apt_id}"}],
+            [{"type": "callback", "text": "➕ Продлить проживание на сутки+", "payload": f"guest:co_plan:extend:{apt_id}"}],
+        ],
+    )
 
 
 def checkout_reminder_loop(bot: MaxBotClient) -> None:

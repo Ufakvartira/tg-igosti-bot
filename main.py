@@ -1044,6 +1044,19 @@ FONT_REGULAR, FONT_BOLD = register_cyrillic_fonts()
 # ГЕНЕРАЦИЯ ЗАПОЛНЕННОГО PDF-ДОГОВОРА
 # ==============================================================================
 def build_contract_pdf(data: Dict[str, Any], out_path: Path, signed: bool = False) -> Path:
+    """Единый договор для всего бота — делегирует в build_reporting_contract_pdf."""
+    payload = dict(data)
+    if not payload.get("reporting_total_rub") and payload.get("total_rub"):
+        payload["reporting_total_rub"] = payload["total_rub"]
+    if not payload.get("reporting_total_rub") and payload.get("price"):
+        parsed = parse_total_rubles(str(payload["price"]))
+        if parsed:
+            payload["reporting_total_rub"] = parsed
+    if not payload.get("phone") and payload.get("signed_phone"):
+        payload["phone"] = payload["signed_phone"]
+    return build_reporting_contract_pdf(payload, out_path, signed=signed)
+
+def _legacy_build_contract_pdf_unused(data: Dict[str, Any], out_path: Path, signed: bool = False) -> Path:
     """Создаёт заполненный PDF-договор найма жилого помещения с правилами проживания."""
     apt = APARTMENTS[data["apt_id"]]
     contract_date = datetime.now().strftime("%d.%m.%Y")
@@ -1243,7 +1256,8 @@ def build_contract_pdf(data: Dict[str, Any], out_path: Path, signed: bool = Fals
             [
                 Paragraph(
                     f"<b>НАЙМОДАТЕЛЬ:</b><br/>{LANDLORD['short_name']}<br/>"
-                    f"ИНН {LANDLORD['inn']}<br/>Тел.: {LANDLORD['phone']}",
+                    f"ИНН {LANDLORD['inn']}<br/>Тел.: {LANDLORD['phone']}"
+                    + ("<br/><br/>Подпись: ________________ / Канунников В.С. /" if signed else ""),
                     table_val,
                 ),
                 Paragraph(
@@ -1271,13 +1285,34 @@ def build_contract_pdf(data: Dict[str, Any], out_path: Path, signed: bool = Fals
                 ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
                 ("TOPPADDING", (0, 0), (-1, -1), 6),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 22 if signed else 6),
                 ("LEFTPADDING", (0, 0), (-1, -1), 8),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 8),
             ]
         )
     )
     story.append(sign_table)
+    if signed:
+        from reportlab.platypus import Flowable as _RegFlowable
+        class _RegContractStamp(_RegFlowable):
+            def __init__(self):
+                super().__init__()
+                self.width = 0
+                self.height = 0
+            def draw(self):
+                stamp_path = _find_reporting_asset("stamp.png")
+                sig_path = _find_reporting_asset("signature.png")
+                if stamp_path:
+                    try:
+                        self.canv.drawImage(str(stamp_path), 49 * mm, 1 * mm, width=29 * mm, height=29 * mm, mask="auto", preserveAspectRatio=True)
+                    except Exception:
+                        pass
+                if sig_path:
+                    try:
+                        self.canv.drawImage(str(sig_path), 19 * mm, 6 * mm, width=26 * mm, height=11 * mm, mask="auto", preserveAspectRatio=True)
+                    except Exception:
+                        pass
+        story.append(_RegContractStamp())
 
     if signed:
         story.append(Spacer(1, 6))
@@ -3981,7 +4016,7 @@ def _draw_stamp_and_sig(
             pass
 
 
-def build_reporting_contract_pdf(data: Dict[str, Any], out_path: Path) -> Path:
+def build_reporting_contract_pdf(data: Dict[str, Any], out_path: Path, signed: bool = True) -> Path:
     """Сокращённый, вычитанный Договор краткосрочной аренды (1–2 стр., единые термины, автоподстановка)."""
     font_reg, font_bold = register_cyrillic_fonts()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3995,6 +4030,10 @@ def build_reporting_contract_pdf(data: Dict[str, Any], out_path: Path) -> Path:
     ci_time, co_time = get_apt_times(apt_id)
 
     total_rub = float(data.get("reporting_total_rub") or data.get("total_rub") or 0)
+    if total_rub <= 0 and data.get("price"):
+        parsed_p = parse_total_rubles(str(data["price"]))
+        if parsed_p:
+            total_rub = float(parsed_p)
     nights, per_night = calc_nights_and_rate(data.get("checkin_date", ""), data.get("checkout_date", ""), total_rub)
     doc_num = _reporting_doc_number(data)
     ci_dt = _parse_ru_date(data.get("checkin_date", "")) or datetime.now(UFA_TZ)
@@ -4115,14 +4154,20 @@ def build_reporting_contract_pdf(data: Dict[str, Any], out_path: Path) -> Path:
         "Подпись: ___________________ / Канунников В.С. /"
     )
     signed_at_str = (data.get("signed_at") or "").strip() or ci_dt.strftime("%d.%m.%Y")
-    pep_box_contract = (
-        f"<font color='#1D4ED8'><b>✓ ПОДПИСАНО ПЭП (ФЗ-63)</b></font><br/>"
-        f"<font size='7.3' color='#334155'>"
-        f"Подписант: {guest_name}<br/>"
-        f"Тел.: {guest_phone}<br/>"
-        f"Дата/время: {signed_at_str}"
-        f"</font>"
-    )
+    if signed:
+        pep_box_contract = (
+            f"<font color='#1D4ED8'><b>✓ ПОДПИСАНО ПЭП (ФЗ-63)</b></font><br/>"
+            f"<font size='7.3' color='#334155'>"
+            f"Подписант: {guest_name}<br/>"
+            f"Тел.: {guest_phone}<br/>"
+            f"Дата/время: {signed_at_str}"
+            f"</font>"
+        )
+    else:
+        pep_box_contract = (
+            f"<font color='#64748B'><b>Ожидает подписания ПЭП</b></font><br/>"
+            f"<font size='7.3' color='#64748B'>Черновик договора для ознакомления</font>"
+        )
     guest_block = (
         f"<b>АРЕНДАТОР:</b><br/>"
         f"{guest_name}<br/>"
